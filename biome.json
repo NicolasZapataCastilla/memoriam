@@ -1,0 +1,79 @@
+{
+	"linter": {
+		"enabled": true,
+		"rules": {
+			"preset": "recommended",
+			"suspicious": {
+				"noControlCharactersInRegex": "off",
+				"noConfusingVoidType": "off"
+			},
+			"complexity": {
+				"noAdjacentSpacesInRegex": "off"
+			},
+			"style": {
+				"noNonNullAssertion": "off",
+				"useTemplate": "off"
+			}
+		}
+	},
+	"formatter": {
+		"enabled": false
+	},
+	"assist": {
+		"enabled": false
+	},
+	"vcs": {
+		"enabled": true,
+		"clientKind": "git",
+		"useIgnoreFile": true
+	},
+	"files": {
+		"includes": [
+			"pi/**/*.ts",
+			"pi/**/*.mjs",
+			"pi/**/*.js",
+			"!pi/node_modules"
+		]
+	},
+	"overrides": [
+		{
+			"includes": [
+				"pi/index.ts"
+			],
+			"linter": {
+				"rules": {
+					"correctness": {
+						"noUnusedVariables": "off"
+					},
+					"suspicious": {
+						"noAssignInExpressions": "off"
+					}
+				}
+			}
+		},
+		{
+			"includes": [
+				"pi/test/real-agent-workflows.test.mjs"
+			],
+			"linter": {
+				"rules": {
+					"correctness": {
+						"noUnsafeFinally": "off"
+					}
+				}
+			}
+		},
+		{
+			"includes": [
+				"pi/test/support/native-host.mjs"
+			],
+			"linter": {
+				"rules": {
+					"suspicious": {
+						"noAssignInExpressions": "off"
+					}
+				}
+			}
+		}
+	]
+}
