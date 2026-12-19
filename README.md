@@ -73,7 +73,7 @@ Si eres un agente que trabaja en este repositorio, lee primero [AGENTS.md](AGENT
 | Vigencia y confianza (duplicados, lo vencido, secretos, memoria entre marcas, revisión de vigencia) | Hecho; la aprobación humana de lo que pasa a ser conocimiento espera al servidor |
 | Ciclo automático: al abrir un proyecto, lo que cambió desde la última vez | Hecho |
 | Memoria del proyecto y del oficio | Pendiente |
-| Servidor con PostgreSQL para el equipo | Probado aparte |
+| Servidor con PostgreSQL para el equipo | Pendiente: el motor ya lo trae |
 | Programa compilado listo para el instalador | Hecho: cada versión lo trae adjunto, con su huella en `huella-del-motor.json` |
 
 ## Documentación
