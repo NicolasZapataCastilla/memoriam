@@ -23,6 +23,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -85,8 +86,10 @@ func init() {
 
 var (
 	storeNew                   = store.New
+	storeNewForLocalStartup    = store.NewWithStartupContext
 	storeDefaultConfig         = store.DefaultConfig
 	newHTTPServer              = server.New
+	listenLocalStartup         = server.ListenLocalStartup
 	startHTTP                  = (*server.Server).Start
 	serveGenerationInvalidated = (*server.Server).GenerationInvalidated
 	serveGenerationError       = (*store.Store).GenerationError
@@ -138,12 +141,15 @@ var (
 	checkForUpdates         = versioncheck.CheckLatest
 	migrateOrphanedDatabase = migrateOrphanedDB
 
-	setupSupportedAgents         = setup.SupportedAgents
-	setupInstallAgent            = setup.Install
-	setupAddClaudeCodeAllowlist  = setup.AddClaudeCodeAllowlist
-	setupEnsureClaudeCodeUserMCP = setup.EnsureClaudeCodeUserMCP
-	setupVerifyClaudeCodeSlim    = setup.VerifyClaudeCodeSlimCapability
-	scanInputLine                = fmt.Scanln
+	setupSupportedAgents                   = setup.SupportedAgents
+	setupInstallAgent                      = setup.Install
+	setupAddClaudeCodeAllowlist            = setup.AddClaudeCodeAllowlist
+	setupAddClaudeCodeMemoryWriteAllowlist = setup.AddClaudeCodeMemoryWriteAllowlist
+	setupEnsureMCPOnly                     = setup.EnsureMCPOnly
+	setupSetClaudeWindowsNativePrompt      = setup.SetClaudeWindowsNativePrompt
+	setupSetClaudeWindowsExtendedGuard     = setup.SetClaudeWindowsNativePromptWithExtendedGuard
+	setupVerifyClaudeCodeSlim              = setup.VerifyClaudeCodeSlimCapability
+	scanInputLine                          = fmt.Scanln
 
 	storeSearch = func(s *store.Store, query string, opts store.SearchOptions) ([]store.SearchResult, error) {
 		return s.Search(query, opts)
@@ -791,6 +797,12 @@ func main() {
 		}
 	}
 
+	// MCP-only setup does not need database configuration or startup maintenance.
+	if os.Args[1] == "setup" && slices.Contains(os.Args[2:], "--mcp-only") {
+		cmdSetup(store.Config{})
+		return
+	}
+
 	if shouldCheckForUpdates(os.Args[1:]) {
 		printUpdateCheckResult(checkForUpdates(version))
 	}
@@ -832,11 +844,18 @@ func main() {
 		return
 	}
 
+	if os.Args[1] == "doctor" && len(os.Args) > 2 && os.Args[2] == "host-session" {
+		cmdDoctorHostSession(cfg, os.Args[3:])
+		return
+	}
+
 	if usesLocalSQLite(os.Args[1:]) {
-		if err := prepareSQLiteTemp(cfg.DataDir); err != nil {
+		release, err := prepareSQLiteTemp(cfg.DataDir)
+		if err != nil {
 			fatal(err)
 			return
 		}
+		defer release()
 	}
 
 	// Migrate orphaned databases that ended up in wrong locations
@@ -849,6 +868,26 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		if err := cmdServe(cfg); err != nil {
+			fatal(err)
+		}
+	case "run":
+		if err := cmdRun(cfg, os.Args[2:]); err != nil {
+			fatal(err)
+		}
+	case "ps":
+		if err := cmdPs(cfg, os.Args[2:]); err != nil {
+			fatal(err)
+		}
+	case "stop":
+		if err := cmdStop(cfg, os.Args[2:]); err != nil {
+			fatal(err)
+		}
+	case "logs":
+		if err := cmdLogs(cfg, os.Args[2:]); err != nil {
+			fatal(err)
+		}
+	case "restart":
+		if err := cmdRestart(cfg, os.Args[2:]); err != nil {
 			fatal(err)
 		}
 	case "mcp":
@@ -906,7 +945,7 @@ func shouldCheckForUpdates(args []string) bool {
 	}
 	command := strings.ToLower(strings.TrimSpace(args[0]))
 	switch command {
-	case "mcp", "serve", "protocol-mode", "tui", "doctor", "version", "--version", "-v", "help", "--help", "-h", "init", "hook":
+	case "mcp", "serve", "run", "ps", "stop", "logs", "restart", "protocol-mode", "tui", "doctor", "version", "--version", "-v", "help", "--help", "-h", "init", "hook":
 		return false
 	case "cloud":
 		return len(args) < 2 || strings.ToLower(strings.TrimSpace(args[1])) != "serve"
@@ -957,6 +996,44 @@ func cmdServe(cfg store.Config) error {
 	if err != nil {
 		return err
 	}
+	return serveWith(cfg, options)
+}
+
+var localServeTraceEpoch = time.Now()
+
+// serveWith is the shared serving body behind `engram serve` and `engram run`
+// (foreground mode). It owns the store, server, autosync, and signal loop.
+func serveWith(cfg store.Config, options serveOptions) error {
+	var err error
+	var ownedListener net.Listener
+	if options.sessionOwned {
+		ownedListener, err = inheritedOwnedListener()
+		if err != nil {
+			return err
+		}
+		if ownedListener != nil {
+			defer func() { _ = ownedListener.Close() }()
+		}
+	}
+	readyFile, readyToken := os.Getenv("ENGRAM_RUN_READY_FILE"), os.Getenv("ENGRAM_RUN_READY_TOKEN")
+	detachedDaemon := readyFile != "" && readyToken != ""
+	var startup *server.LocalStartup
+	var trace *store.StartupTrace
+	if !options.sessionOwned && options.socketPath == "" && options.port > 0 && !detachedDaemon {
+		if os.Getenv("ENGRAM_STARTUP_PHASES") == "1" {
+			trace = store.NewStartupTrace(os.Stderr, localServeTraceEpoch)
+		}
+		// An already occupied port still takes the normal bind path, which
+		// uses the validated store identity to classify its current owner.
+		trace.Mark("early-bind")
+		startup, _ = listenLocalStartup(options.port)
+		trace.Mark("early-bind-attempted")
+		if startup != nil {
+			defer startup.Close()
+		} else {
+			trace.Mark("early-bind-unavailable")
+		}
+	}
 
 	// Owned EOF cancels startup lock waits as well as serving. Construction
 	// stays synchronous so cleanup cannot race abandoned live store work.
@@ -966,7 +1043,28 @@ func cmdServe(cfg store.Config) error {
 	var s *store.Store
 	if options.sessionOwned {
 		parentEOF = watchOwnedParent(os.Stdin, cancel)
+		if ownedListener != nil {
+			cfg.DataDir = filepath.Clean(cfg.DataDir)
+			if err := store.ValidateDataDirectory(cfg.DataDir); err != nil {
+				return err
+			}
+			if err := retainOwnedStoreLease(ctx, cfg.DataDir); err != nil {
+				if errors.Is(err, context.Canceled) {
+					return nil
+				}
+				return err
+			}
+		}
 		s, err = store.NewWithContext(ctx, cfg)
+	} else if startup != nil {
+		trace.Mark("store-open")
+		s, err = storeNewForLocalStartup(trace.Context(startup.Context()), cfg)
+		if cause := context.Cause(startup.Context()); cause != nil {
+			if s != nil {
+				_ = s.Close()
+			}
+			return fmt.Errorf("engram server stopped during initialization: %w", cause)
+		}
 	} else {
 		s, err = storeNew(cfg)
 	}
@@ -982,15 +1080,33 @@ func cmdServe(cfg store.Config) error {
 	}
 
 	srv := newHTTPServer(s, options.port)
+	if startup != nil {
+		srv.UseLocalStartup(startup)
+	}
 	if options.sessionOwned {
 		srv.SetSessionOwnedToken(os.Getenv("ENGRAM_TOKEN"))
+		if ownedListener != nil {
+			srv.UseSessionOwnedListener(ownedListener)
+		}
 		srv.SetOnReady(func(addr net.Addr) error {
 			select {
 			case <-parentEOF:
 				return fmt.Errorf("session-owned parent closed before readiness")
 			default:
 			}
-			return emitOwnedReadiness(addr, s.InstanceID())
+			return emitOwnedReadiness(addr, s.InstanceID(), ownedListener != nil)
+		})
+	}
+	// Daemon child mode (`engram run -d`): publish the pidfile and the parent
+	// handshake record once the listener is bound; errors abort serving so a
+	// half-started daemon never reports success. The start token is also
+	// reported on /health so pidfile owners can confirm this daemon's
+	// identity before signaling its pid.
+	if detachedDaemon && !options.sessionOwned {
+		dataDir := cfg.DataDir
+		srv.SetDaemonToken(readyToken)
+		srv.SetOnReady(func(addr net.Addr) error {
+			return writeRunReadiness(dataDir, readyFile, readyToken, addr)
 		})
 	}
 	srv.SetSocketPath(options.socketPath)
@@ -1032,6 +1148,7 @@ func cmdServe(cfg store.Config) error {
 	notifySignals(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals(sigCh)
 	serveResult := make(chan error, 1)
+	trace.Mark("http-dispatch")
 	go func() { serveResult <- startHTTP(srv) }()
 	var terminal, serveErr error
 	select {
@@ -1256,6 +1373,10 @@ func cmdMCP(cfg store.Config) {
 	defer stopAutosync()
 
 	mcpCfg := mcp.MCPConfig{DefaultProject: projectOverride, Version: version}
+	// Setup uses agent. A host-wide core selection also covers its plugin hooks.
+	if os.Getenv("ENGRAM_PROFILE") == "core" && (toolsFilter == "" || toolsFilter == "agent") {
+		toolsFilter = "core"
+	}
 	allowlist := resolveMCPTools(toolsFilter)
 	mcpSrv := newMCPServerWithConfig(s, mcpCfg, allowlist)
 
@@ -1400,7 +1521,7 @@ func cmdTUI(cfg store.Config) {
 
 func cmdSearch(cfg store.Config) {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: engram search <query> [--type TYPE] [--project PROJECT|--all] [--scope SCOPE] [--limit N] [--match all|any]")
+		fmt.Fprintln(os.Stderr, "usage: engram search <query> [--type TYPE] [--project PROJECT|--all] [--scope SCOPE] [--org ORG] [--limit N] [--match all|any]")
 		exitFunc(1)
 	}
 
@@ -1440,6 +1561,14 @@ func cmdSearch(cfg store.Config) {
 				opts.MatchMode = os.Args[i+1]
 				i++
 			}
+		case "--org":
+			if i+1 >= len(os.Args) || strings.HasPrefix(os.Args[i+1], "-") {
+				fmt.Fprintln(os.Stderr, "error: --org requires a value")
+				exitFunc(1)
+				return
+			}
+			opts.Org = strings.TrimSpace(os.Args[i+1])
+			i++
 		default:
 			queryParts = append(queryParts, os.Args[i])
 		}
@@ -1481,14 +1610,18 @@ func cmdSearch(cfg store.Config) {
 		if r.Project != nil {
 			project = fmt.Sprintf(" | project: %s", *r.Project)
 		}
-		fmt.Printf("[%d] #%d (%s) — %s\n    %s\n    %s%s | scope: %s\n\n",
+		org := ""
+		if r.Org != nil {
+			org = fmt.Sprintf(" | org: %s", *r.Org)
+		}
+		fmt.Printf("[%d] #%d (%s) — %s\n    %s\n    %s%s | scope: %s%s\n\n",
 			i+1, r.ID, r.Type, r.Title,
 			truncate(r.Content, 300),
-			timeutil.FormatLocal(r.CreatedAt), project, r.Scope)
+			timeutil.FormatLocal(r.CreatedAt), project, r.Scope, org)
 	}
 }
 
-const saveUsage = "usage: engram save <title> <content> [--type TYPE] [--project PROJECT] [--scope SCOPE] [--topic TOPIC_KEY]\nUntracked folders inside a HOME Git repository require --project, ENGRAM_PROJECT, or .engram/config.json project_name."
+const saveUsage = "usage: engram save <title> <content> [--type TYPE] [--project PROJECT] [--scope SCOPE] [--topic TOPIC_KEY] [--org ORG]\nUntracked folders inside a HOME Git repository require --project, ENGRAM_PROJECT, or .engram/config.json project_name."
 
 type saveArgs struct {
 	title       string
@@ -1497,6 +1630,7 @@ type saveArgs struct {
 	projectName string
 	scope       string
 	topicKey    string
+	org         string
 }
 
 // parseSaveArgs accepts save flags anywhere around the two required positionals.
@@ -1513,7 +1647,7 @@ func parseSaveArgs(args []string) (saveArgs, error) {
 			continue
 		}
 		if !endOfOptions && strings.HasPrefix(arg, "-") {
-			if arg != "--type" && arg != "--project" && arg != "--scope" && arg != "--topic" {
+			if arg != "--type" && arg != "--project" && arg != "--scope" && arg != "--topic" && arg != "--org" {
 				return saveArgs{}, fmt.Errorf("unknown save flag: %s", arg)
 			}
 			if i+1 >= len(args) || strings.TrimSpace(args[i+1]) == "" || strings.HasPrefix(args[i+1], "-") {
@@ -1529,6 +1663,8 @@ func parseSaveArgs(args []string) (saveArgs, error) {
 				parsed.scope = args[i]
 			case "--topic":
 				parsed.topicKey = args[i]
+			case "--org":
+				parsed.org = strings.TrimSpace(args[i])
 			}
 			continue
 		}
@@ -1559,6 +1695,7 @@ func cmdSave(cfg store.Config) {
 	projectName := args.projectName
 	scope := args.scope
 	topicKey := args.topicKey
+	org := args.org
 
 	// Reject titleless saves before opening the store or creating a session
 	// (#459). The store applies the same rule as a backstop.
@@ -1626,6 +1763,21 @@ func cmdSave(cfg store.Config) {
 		return
 	}
 
+	if advisory := resolved.ImplicitGitProjectCollisionWarning(s.DataDir()); advisory != "" {
+		_, _ = fmt.Fprintln(os.Stderr, advisory)
+	}
+
+	// --org wins when given explicitly; otherwise inherit from the nearest
+	// .engram/config.json org field for this cwd, independent of how the
+	// project name itself was resolved (#776).
+	if strings.TrimSpace(org) == "" {
+		// InspectOnly: this lookup only wants the org label; it must not
+		// publish a Git identity binding as a side effect (#1596).
+		if cfgResult := detectProjectFull(cwd, project.DetectionOptions{InspectOnly: true}); cfgResult.Org != "" {
+			org = cfgResult.Org
+		}
+	}
+
 	provenance := &store.ProjectProvenance{Source: resolved.Source, Directory: cwd}
 	if strings.TrimSpace(args.projectName) != "" {
 		provenance.RawProject = args.projectName
@@ -1647,6 +1799,7 @@ func cmdSave(cfg store.Config) {
 		Project:           projectName,
 		Scope:             scope,
 		TopicKey:          topicKey,
+		Org:               org,
 	})
 	if err != nil {
 		fatal(err)
@@ -2611,6 +2764,7 @@ func cmdObsidianExport(cfg store.Config) {
 	var (
 		vault       string
 		project     string
+		org         string
 		since       string
 		force       bool
 		graphConfig string
@@ -2631,6 +2785,14 @@ func cmdObsidianExport(cfg store.Config) {
 				project = os.Args[i+1]
 				i++
 			}
+		case "--org":
+			if i+1 >= len(os.Args) || strings.HasPrefix(os.Args[i+1], "-") {
+				fmt.Fprintln(os.Stderr, "error: --org requires a value")
+				exitFunc(1)
+				return
+			}
+			org = strings.TrimSpace(os.Args[i+1])
+			i++
 		case "--all":
 			allProjects = true
 		case "--since":
@@ -2702,6 +2864,7 @@ func cmdObsidianExport(cfg store.Config) {
 	exportCfg := obsidian.ExportConfig{
 		VaultPath:   vault,
 		Project:     project,
+		Org:         org,
 		Force:       force,
 		GraphConfig: graphMode,
 	}
@@ -2969,13 +3132,27 @@ func cmdProjectsRescueOwnership(cfg store.Config) {
 }
 
 func cmdProjectsList(cfg store.Config) {
+	org := ""
+	for i := 3; i < len(os.Args); i++ {
+		switch os.Args[i] {
+		case "--org":
+			if i+1 >= len(os.Args) || strings.HasPrefix(os.Args[i+1], "-") {
+				fmt.Fprintln(os.Stderr, "error: --org requires a value")
+				exitFunc(1)
+				return
+			}
+			org = strings.TrimSpace(os.Args[i+1])
+			i++
+		}
+	}
+
 	s, err := storeNew(cfg)
 	if err != nil {
 		fatal(err)
 	}
 	defer s.Close()
 
-	projects, err := s.ListProjectsWithStats()
+	projects, err := s.ListProjectsWithStats(org)
 	if err != nil {
 		fatal(err)
 	}
@@ -2985,7 +3162,11 @@ func cmdProjectsList(cfg store.Config) {
 		return
 	}
 
-	fmt.Printf("Projects (%d):\n", len(projects))
+	if org != "" {
+		fmt.Printf("Projects (%d) — org: %s\n", len(projects), org)
+	} else {
+		fmt.Printf("Projects (%d):\n", len(projects))
+	}
 	for _, p := range projects {
 		sessionWord := "sessions"
 		if p.SessionCount == 1 {
@@ -3156,7 +3337,7 @@ func cmdProjectsConsolidate(cfg store.Config) {
 		// Only normalization-equivalent legacy names are safe automatic candidates.
 		similar := findNormalizationEquivalentProjects(canonical, allNames)
 
-		allStats, _ := s.ListProjectsWithStats()
+		allStats, _ := s.ListProjectsWithStats("")
 		statsMap := make(map[string]store.ProjectStats)
 		for _, ps := range allStats {
 			statsMap[ps.Name] = ps
@@ -3194,27 +3375,15 @@ func cmdProjectsConsolidate(cfg store.Config) {
 			return
 		}
 
-		var sources []string
-		if answer == "all" || answer == "a" {
-			for _, sm := range similar {
-				sources = append(sources, sm.Name)
+		plan := planDetectedProjectConsolidation(canonical, similar, answer)
+		if len(plan.invalidSelections) > 0 {
+			fmt.Fprintf(os.Stderr, "Invalid selection: %q (expected 1-%d)\n", plan.invalidSelections[0], len(similar))
+			if dryRun {
+				exitFunc(1)
 			}
-		} else {
-			// Parse comma-separated indices
-			for _, part := range strings.Split(answer, ",") {
-				part = strings.TrimSpace(part)
-				idx := 0
-				if _, err := fmt.Sscanf(part, "%d", &idx); err != nil || idx < 1 || idx > len(similar) {
-					fmt.Fprintf(os.Stderr, "Invalid selection: %q (expected 1-%d)\n", part, len(similar))
-					if dryRun {
-						exitFunc(1)
-					}
-					return
-				}
-				sources = append(sources, similar[idx-1].Name)
-			}
+			return
 		}
-
+		sources := plan.sources
 		if len(sources) == 0 {
 			fmt.Println("Nothing selected.")
 			return
@@ -3245,7 +3414,7 @@ func cmdProjectsConsolidate(cfg store.Config) {
 	}
 
 	// --all mode: group all projects by normalization equivalence.
-	projects, err := s.ListProjectsWithStats()
+	projects, err := s.ListProjectsWithStats("")
 	if err != nil {
 		fatal(err)
 	}
@@ -3295,8 +3464,6 @@ func cmdProjectsConsolidate(cfg store.Config) {
 		scanInputLine(&answer)
 		answer = strings.TrimSpace(strings.ToLower(answer))
 
-		canonical := g.Canonical
-
 		if answer == "skip" || answer == "s" || answer == "n" || answer == "" {
 			fmt.Println("  Skipped.")
 			fmt.Println()
@@ -3320,31 +3487,11 @@ func cmdProjectsConsolidate(cfg store.Config) {
 			renameTarget, _ = store.NormalizeProject(input)
 			answer = "all" // after rename, merge everything then migrate
 		}
-		mergeCanonical, _ := store.NormalizeProject(canonical)
-
-		// Determine which sources to merge
-		var sources []string
-		if answer == "all" || answer == "a" || answer == "y" || answer == "yes" {
-			for _, name := range g.Names {
-				if name != mergeCanonical {
-					sources = append(sources, name)
-				}
-			}
-		} else {
-			// Parse comma-separated indices
-			for _, part := range strings.Split(answer, ",") {
-				part = strings.TrimSpace(part)
-				idx := 0
-				if _, err := fmt.Sscanf(part, "%d", &idx); err != nil || idx < 1 || idx > len(g.Names) {
-					fmt.Fprintf(os.Stderr, "  Invalid selection: %q (expected 1-%d)\n", part, len(g.Names))
-					fmt.Println()
-					continue
-				}
-				selected := g.Names[idx-1]
-				if selected != mergeCanonical {
-					sources = append(sources, selected)
-				}
-			}
+		plan := planGroupedProjectConsolidation(g, answer, renameTarget)
+		mergeCanonical, sources := plan.canonical, plan.sources
+		for _, part := range plan.invalidSelections {
+			fmt.Fprintf(os.Stderr, "  Invalid selection: %q (expected 1-%d)\n", part, len(g.Names))
+			fmt.Println()
 		}
 		if len(sources) == 0 {
 			fmt.Println("  Nothing to merge.")
@@ -3367,15 +3514,15 @@ func cmdProjectsConsolidate(cfg store.Config) {
 			reportUnmergedSources(sources, result)
 		}
 
-		if renameTarget != "" && renameTarget != mergeCanonical {
-			migrateResult, err := s.MigrateProject(mergeCanonical, renameTarget)
+		if plan.renameTarget != "" && plan.renameTarget != mergeCanonical {
+			migrateResult, err := s.MigrateProject(mergeCanonical, plan.renameTarget)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "  Error renaming %q → %q: %v\n", mergeCanonical, renameTarget, err)
+				fmt.Fprintf(os.Stderr, "  Error renaming %q → %q: %v\n", mergeCanonical, plan.renameTarget, err)
 				fmt.Println()
 				continue
 			}
 			fmt.Printf("  Renamed %q → %q: %d obs, %d sessions, %d prompts\n",
-				mergeCanonical, renameTarget,
+				mergeCanonical, plan.renameTarget,
 				migrateResult.ObservationsUpdated, migrateResult.SessionsUpdated, migrateResult.PromptsUpdated)
 		}
 		fmt.Println()
@@ -3400,7 +3547,7 @@ func cmdProjectsPrune(cfg store.Config) {
 	}
 	defer s.Close()
 
-	allStats, err := s.ListProjectsWithStats()
+	allStats, err := s.ListProjectsWithStats("")
 	if err != nil {
 		fatal(err)
 	}
@@ -3572,14 +3719,19 @@ func cmdSetup(cfg store.Config) {
 	args := os.Args[2:]
 
 	var (
-		helpSeen        bool
-		protocolRaw     string
-		protocolFlag    bool
-		mcpOnly         bool
-		slug            string
-		slugSeen        bool
-		extraBareSeen   bool
-		unknownFlagSeen bool
+		helpSeen          bool
+		protocolRaw       string
+		protocolFlag      bool
+		mcpOnly           bool
+		allowMemoryWrites bool
+		nativePrompt      string
+		nativePromptSeen  bool
+		windowsGuard      string
+		windowsGuardSeen  bool
+		slug              string
+		slugSeen          bool
+		extraBareSeen     bool
+		unknownFlagSeen   bool
 	)
 
 	for i := 0; i < len(args); i++ {
@@ -3603,8 +3755,18 @@ func cmdSetup(cfg store.Config) {
 		case strings.HasPrefix(token, "--protocol="):
 			protocolRaw = strings.TrimPrefix(token, "--protocol=")
 			protocolFlag = true
+		case token == "--allow-memory-writes":
+			allowMemoryWrites = true
 		case token == "--mcp-only":
 			mcpOnly = true
+		case token == "--native-windows-prompt" || strings.HasPrefix(token, "--native-windows-prompt="):
+			unknownFlagSeen = unknownFlagSeen || nativePromptSeen
+			nativePromptSeen = true
+			nativePrompt = strings.TrimPrefix(token, "--native-windows-prompt=")
+		case token == "--windows-pretooluse" || strings.HasPrefix(token, "--windows-pretooluse="):
+			unknownFlagSeen = unknownFlagSeen || windowsGuardSeen
+			windowsGuardSeen = true
+			windowsGuard = strings.TrimPrefix(token, "--windows-pretooluse=")
 		case strings.HasPrefix(token, "-"):
 			// Unrecognized hyphen-prefixed token: record it but keep
 			// scanning so a --protocol appearing later is still parsed
@@ -3624,6 +3786,46 @@ func cmdSetup(cfg store.Config) {
 	case helpSeen:
 		printSetupUsage()
 		return
+	case nativePromptSeen || windowsGuardSeen:
+		if slug != "claude-code" || mcpOnly || allowMemoryWrites || protocolFlag || extraBareSeen || unknownFlagSeen ||
+			(nativePrompt != "enable" && nativePrompt != "disable") ||
+			(windowsGuardSeen && (nativePrompt != "enable" || windowsGuard != "extended")) {
+			fatal(fmt.Errorf("usage: engram setup claude-code --native-windows-prompt=enable|disable [--windows-pretooluse=extended with enable]"))
+			return
+		}
+		if windowsGuardSeen {
+			if err := setupSetClaudeWindowsExtendedGuard(); err != nil {
+				fatal(err)
+				return
+			}
+			fmt.Println("Claude Code Windows native prompt hook and extended PreToolUse deadline enabled.")
+			return
+		}
+		if err := setupSetClaudeWindowsNativePrompt(nativePrompt == "enable"); err != nil {
+			fatal(err)
+			return
+		}
+		if nativePrompt == "enable" {
+			fmt.Println("Claude Code Windows native prompt hook enabled.")
+		} else {
+			fmt.Println("Claude Code Windows native prompt hook disabled.")
+		}
+		return
+	case allowMemoryWrites && (!slugSeen || slug != "claude-code" || mcpOnly || extraBareSeen || unknownFlagSeen):
+		fatal(fmt.Errorf("--allow-memory-writes requires claude-code and cannot be combined with --mcp-only, unknown flags or extra arguments"))
+		return
+	case mcpOnly:
+		if extraBareSeen || unknownFlagSeen || protocolFlag {
+			fatal(fmt.Errorf("--mcp-only cannot be combined with --protocol, unknown flags or extra arguments"))
+			return
+		}
+		message, err := setupEnsureMCPOnly(slug)
+		if err != nil {
+			fatal(err)
+			return
+		}
+		fmt.Println(message)
+		return
 	case extraBareSeen:
 		fmt.Fprintln(os.Stderr, "usage: engram setup [<agent>] [--protocol=slim|full]")
 		exitFunc(1)
@@ -3639,19 +3841,21 @@ func cmdSetup(cfg store.Config) {
 		}
 		cmdSetupInteractive(cfg, mode)
 		return
-	case mcpOnly:
-		if !slugSeen || slug != "claude-code" {
-			fatal(fmt.Errorf("--mcp-only requires claude-code"))
-			return
-		}
-		if err := setupEnsureClaudeCodeUserMCP(); err != nil {
-			fatal(err)
-		}
-		return
 	case slugSeen:
 		result, err := setupInstallAgent(slug)
 		if err != nil {
 			fatal(err)
+			return
+		}
+		if allowMemoryWrites {
+			if !result.MCPConfigured {
+				fatal(fmt.Errorf("--allow-memory-writes requires successful Claude Code MCP registration; no permissions added"))
+				return
+			}
+			if err := setupAddClaudeCodeMemoryWriteAllowlist(); err != nil {
+				fatal(err)
+				return
+			}
 		}
 		if protocolFlag {
 			mode := resolveProtocolModeFlag(protocolRaw)
@@ -3660,7 +3864,7 @@ func cmdSetup(cfg store.Config) {
 		}
 		fmt.Printf("✓ Installed %s plugin (%d files)\n", result.Agent, result.Files)
 		fmt.Printf("  → %s\n", result.Destination)
-		printPostInstall(result)
+		printPostInstallWithMemoryWrites(result, allowMemoryWrites)
 	default:
 		// No slug: interactive menu. Mode (if any) applies to whichever
 		// slug the user selects.
@@ -3733,6 +3937,19 @@ func printSetupUsage() {
 	fmt.Println("                          and only with a clean tagged engram release >= 1.4.0.")
 	fmt.Println("                          Claude Code slim also requires Engram plugin >= 0.1.1;")
 	fmt.Println("                          setup warns, but continues, when it cannot verify it.")
+	fmt.Println("  --allow-memory-writes  Claude Code only: explicitly allow the finite memory-write")
+	fmt.Println("                          tool set for both MCP prefixes, without reading stdin.")
+	fmt.Println("                          Bypasses prompts and auto-mode classification for these tools;")
+	fmt.Println("                          excludes mem_delete and mem_merge_projects. Session checks remain.")
+	fmt.Println("                          Cannot be combined with --mcp-only.")
+	fmt.Println("  --mcp-only              Register local stdio for claude-code, codex or opencode.")
+	fmt.Println("                          Fresh entries use core; existing selections are retained.")
+	fmt.Println("  --native-windows-prompt=enable|disable")
+	fmt.Println("                          Windows Claude Code only. Select the native prompt hook")
+	fmt.Println("                          or return to Bash in the managed user plugin.")
+	fmt.Println("  --windows-pretooluse=extended")
+	fmt.Println("                          With --native-windows-prompt=enable, allow 10 seconds")
+	fmt.Println("                          for Claude and 7 seconds for Engram session confirmation.")
 	fmt.Println("  --help, -h              Show this help and exit.")
 }
 
@@ -3862,6 +4079,11 @@ func meetsProtocolVersionFloor(v string) bool {
 // printPostInstall prints the agent-specific next steps after a successful
 // setup run, including MCP registration status and allowlist prompts.
 func printPostInstall(result *setup.Result) {
+	printPostInstallWithMemoryWrites(result, false)
+}
+
+// memoryWritesAllowed means the explicit, bounded settings write already succeeded.
+func printPostInstallWithMemoryWrites(result *setup.Result, memoryWritesAllowed bool) {
 	switch result.Agent {
 	case "opencode":
 		fmt.Println("\nNext steps:")
@@ -3882,22 +4104,29 @@ func printPostInstall(result *setup.Result) {
 		fmt.Println("  1. Restart Pi so packages and MCP config are reloaded")
 		fmt.Println("  2. Verify with: pi list")
 	case "claude-code":
-		// Offer to add engram tools to the permissions allowlist
-		fmt.Printf("\nAdd engram tools to %s allowlist?\n", setup.ClaudeCodeSettingsPath())
-		fmt.Print("This prevents Claude Code from asking permission on every tool call.\n")
-		fmt.Print("Add to allowlist? (y/N): ")
-		var answer string
-		scanInputLine(&answer)
-		answer = strings.TrimSpace(strings.ToLower(answer))
-		if answer == "y" || answer == "yes" {
-			if err := setupAddClaudeCodeAllowlist(); err != nil {
-				fmt.Fprintf(os.Stderr, "  warning: could not update allowlist: %v\n", err)
-				fmt.Fprintf(os.Stderr, "  You can add them manually to permissions.allow in %s\n", setup.ClaudeCodeSettingsPath())
-			} else {
-				fmt.Println("  ✓ Engram tools added to allowlist")
-			}
+		if memoryWritesAllowed {
+			fmt.Println("  Claude Code memory-write permissions added for both Engram MCP prefixes.")
+			fmt.Println("  These tools bypass permission prompts and the auto-mode classifier; session checks still apply.")
+			fmt.Println("  mem_delete and mem_merge_projects were not added; existing permissions remain unchanged.")
 		} else {
-			fmt.Printf("  Skipped. You can add them later to permissions.allow in %s\n", setup.ClaudeCodeSettingsPath())
+			// Offer to add engram tools to the permissions allowlist
+			fmt.Printf("\nAdd engram tools to %s allowlist?\n", setup.ClaudeCodeSettingsPath())
+			fmt.Print("This prevents Claude Code from asking permission on every tool call.\n")
+			fmt.Print("Add to allowlist? (y/N): ")
+			var answer string
+			// EOF or unreadable input leaves the default decision as no consent.
+			_, _ = scanInputLine(&answer)
+			answer = strings.TrimSpace(strings.ToLower(answer))
+			if answer == "y" || answer == "yes" {
+				if err := setupAddClaudeCodeAllowlist(); err != nil {
+					fmt.Fprintf(os.Stderr, "  warning: could not update allowlist: %v\n", err)
+					fmt.Fprintf(os.Stderr, "  You can add them manually to permissions.allow in %s\n", setup.ClaudeCodeSettingsPath())
+				} else {
+					fmt.Println("  ✓ Engram tools added to allowlist")
+				}
+			} else {
+				fmt.Printf("  Skipped. You can add them later to permissions.allow in %s\n", setup.ClaudeCodeSettingsPath())
+			}
 		}
 
 		fmt.Println("\nNext steps:")
@@ -3939,9 +4168,17 @@ Usage:
 Commands:
   serve [port]       Start HTTP API server (default: 7437)
   serve --session-owned  Private ephemeral HTTP server; requires ENGRAM_TOKEN, stops on stdin EOF
+  run [-d] [-p PORT]  Start the HTTP API daemon; -d detaches to the background, records
+                     the pidfile under the data dir and prints PID and port; without -d it
+                     serves in the foreground exactly like serve
+  ps                 Report daemon status: running (pid N) on port P / not running / unreachable
+  stop               Stop the daemon tracked by the pidfile (graceful stop, then force)
+  logs [-f]          Print the daemon log; -f follows it (Ctrl+C to exit)
+  restart [-p PORT]  Stop the daemon if running, then start it detached again
   mcp [--tools=PROFILE] [--project NAME]
                      Start MCP server (stdio transport, for any AI agent)
                         Profiles: agent (%d tools), admin (%d tools), all (default, %d)
+                       Core: --tools=core (6 tools) or ENGRAM_PROFILE=core for the host
                        Combine: --tools=agent,admin or pick individual tools
                        Example: engram mcp --tools=agent
                        --project NAME  Set process-level default project (overrides cwd detection).
@@ -3956,8 +4193,8 @@ Commands:
   compatibility --data-dir <absolute-directory> --json
                      Read-only offline store observation (JSON). It never opens, migrates or repairs
                      the store, and never authorizes automatic opening; see README
-  search <query>     Search memories [--type TYPE] [--project PROJECT|--all] [--scope SCOPE] [--limit N] [--match all|any]
-  save <title> <msg> Save a memory  [--type TYPE] [--project PROJECT] [--scope SCOPE]
+  search <query>     Search memories [--type TYPE] [--project PROJECT|--all] [--scope SCOPE] [--org ORG] [--limit N] [--match all|any]
+  save <title> <msg> Save a memory  [--type TYPE] [--project PROJECT] [--scope SCOPE] [--org ORG]
   delete <obs_id>    Delete an observation [--hard] (soft-delete by default; --hard removes permanently)
   delete session <id>
                      Delete a session by ID (session must have no observations)
@@ -3989,7 +4226,8 @@ Commands:
                        --force, -f   Overwrite existing .engram/config.json
   hook resolve-hook-project
                      Inspect the absolute cwd in hook JSON on stdin without HTTP, database or binding writes
-  projects list      List all projects with observation, session, and prompt counts
+  projects list [--org ORG]
+                     List all projects with observation, session, and prompt counts
   projects merge --from <source> --to <canonical> (--dry-run|--apply)
                      Preview or apply a legacy case, separator or Unicode normalization variant merge
   projects consolidate [--all] [--dry-run]
@@ -4019,6 +4257,7 @@ Commands:
                      Export memories to an Obsidian-compatible markdown vault
                        --vault         Path to Obsidian vault root (required)
                         --project       Filter export to a single project (optional; cannot combine with --all)
+                        --org           Filter export to a single org (optional)
                         --all           Export every project
                        --limit         Unsupported; rejected to protect complete reconciliation
                        --since         Export only observations after this date, e.g. 2026-01-01 (optional)
@@ -4064,6 +4303,9 @@ Environment:
                      Does not change Codex prompt capture or bypass session confirmation.
                      Mitigates slow confirmation; does not fix autosync latency.
   ENGRAM_AGENT_CLI   LLM runner for conflicts scan --semantic (claude or opencode)
+  ENGRAM_NO_UPDATE_CHECK
+                     Set to 1 to disable GitHub release update checks for every caller,
+                     including the TUI; true, yes, and on are also accepted.
   ENGRAM_CLOUD_AUTOSYNC
                      Set to 1 to enable background autosync; also requires
                      ENGRAM_CLOUD_TOKEN and ENGRAM_CLOUD_SERVER

@@ -64,6 +64,7 @@ function canonicalEngramToolName(tool: string): string {
 // ─── Memory Instructions ─────────────────────────────────────────────────────
 // These get injected into the agent's context so it knows to call mem_save.
 
+const CORE_PROFILE = process.env.ENGRAM_PROFILE === "core"
 const MEMORY_INSTRUCTIONS = `# Engram Persistent Memory — Protocol
 
 You have access to Engram, a persistent memory system that survives across sessions and compactions.
@@ -292,6 +293,53 @@ async function resolveProjectName(directory: string): Promise<{ project: string;
 return { engramFetch, engramFetchResult, ensureLocalReady, resolveProjectName, localInstanceID, isEngramRunning,
   get readinessDiagnostic() { return readinessDiagnostic },
   get localReady() { return localReady }, set localReady(value: boolean) { localReady = value } }
+}
+
+// The CLI can wait up to 20s for its start lock and 15s for readiness.
+const MANAGED_LAUNCH_TIMEOUT_MS = 40_000
+
+function startManagedDaemon(): Promise<"started" | "unsupported" | "failed"> {
+  return new Promise((resolve) => {
+    const launcher = spawn(ENGRAM_BIN, ["run", "-d"], {
+      // Older cores can print an update diagnostic before rejecting run.
+      env: { ...process.env, ENGRAM_NO_UPDATE_CHECK: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    })
+    let stderrTail = ""
+    let stdoutPrefix = ""
+    launcher.stderr?.on("data", (chunk) => {
+      stderrTail = (stderrTail + String(chunk)).slice(-256)
+    })
+    launcher.stdout?.on("data", (chunk) => {
+      stdoutPrefix += String(chunk).slice(0, 256 - stdoutPrefix.length)
+    })
+
+    const deadline = setTimeout(() => {
+      // Let the CLI finish its own startup or cleanup after OpenCode moves on.
+      launcher.unref()
+      for (const pipe of [launcher.stdout, launcher.stderr]) {
+        if (pipe && "unref" in pipe && typeof pipe.unref === "function") pipe.unref()
+      }
+      resolve("failed")
+    }, MANAGED_LAUNCH_TIMEOUT_MS)
+    launcher.once("error", () => {
+      clearTimeout(deadline)
+      resolve("failed")
+    })
+    launcher.once("close", (code) => {
+      clearTimeout(deadline)
+      if (code === 0) {
+        resolve("started")
+        return
+      }
+      // Older cores print usage to stdout and reject the command at the end
+      // of stderr, after any startup notices. Daemon failures can quote logs.
+      const rejectedRun = /(?:^|\n)unknown command: run(?:\r?\n)*$/.test(stderrTail)
+      const printedUsage = /^engram v[^\r\n]+\r?\n\r?\nUsage:\r?\n  engram <command> \[arguments\]\r?\n/.test(stdoutPrefix)
+      resolve(code === 1 && rejectedRun && printedUsage ? "unsupported" : "failed")
+    })
+  })
 }
 
 function truncate(str: string, max: number): string {
@@ -762,16 +810,22 @@ export const Engram: Plugin = async (ctx) => {
 		const expectedID = CONFIGURED_ENGRAM_URL ? "" : localInstanceID()
 		client.localReady = await isEngramRunning(expectedID)
 		if (!client.localReady && !CONFIGURED_ENGRAM_URL) {
-      const serverChild = spawn(ENGRAM_BIN, ["serve"], {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true,
-      })
-      serverChild.on("error", () => warn("startup"))
-      serverChild.on("exit", (code, signal) => { if (code !== null && code !== 0 || signal) warn("startup") })
-      serverChild.unref()
-			await new Promise((r) => setTimeout(r, 500))
+      const startup = await startManagedDaemon()
 			client.localReady = await isEngramRunning(expectedID)
+      if (!client.localReady && startup === "unsupported") {
+        const serverChild = spawn(ENGRAM_BIN, ["serve"], {
+          detached: true,
+          stdio: "ignore",
+          windowsHide: true,
+        })
+        serverChild.on("error", () => warn("startup"))
+        serverChild.on("exit", (code, signal) => { if (code !== null && code !== 0 || signal) warn("startup") })
+        serverChild.unref()
+        await new Promise((r) => setTimeout(r, 500))
+        client.localReady = await isEngramRunning(expectedID)
+      } else if (!client.localReady && startup === "failed") {
+        warn("startup")
+      }
 		}
     if (!client.localReady) warn("readiness")
 	} catch { warn("startup") }
@@ -896,19 +950,20 @@ export const Engram: Plugin = async (ctx) => {
     // the passive capture endpoint so the server extracts learnings.
 
     "tool.execute.before": async (input, output) => {
-      if (!SESSION_ATTRIBUTED_WRITE_TOOLS.has(canonicalEngramToolName(input.tool))) return
+      const tool = canonicalEngramToolName(input.tool)
+      if (!SESSION_ATTRIBUTED_WRITE_TOOLS.has(tool)) return
       const failure = { reason: "session-unavailable-or-invalid-chain" }
+      const sessionError = () => new Error(`gentle-engram could not resolve an authoritative OpenCode runtime session for ${tool} [${failure.reason}]. Reopen the session in the current project and retry; if it persists, check OpenCode runtime session metadata.`)
       const authoritativeSessionID = await resolveAuthoritativeSessionID(input.sessionID, failure)
       if (!authoritativeSessionID) {
-        throw new Error(`gentle-engram could not resolve an authoritative OpenCode runtime session for ${canonicalEngramToolName(input.tool)} [${failure.reason}]. Reopen the session in the current project and retry; if it persists, check OpenCode runtime session metadata.`)
+        throw sessionError()
       }
       const registered = await ensureSession(authoritativeSessionID, true)
       const confirmedSessionID = await resolveAuthoritativeSessionID(input.sessionID, failure)
       if (confirmedSessionID !== authoritativeSessionID) {
-        throw new Error(`gentle-engram could not resolve an authoritative OpenCode runtime session for ${canonicalEngramToolName(input.tool)} [${failure.reason}]. Reopen the session in the current project and retry; if it persists, check OpenCode runtime session metadata.`)
+        throw sessionError()
       }
       if (!registered) {
-        const tool = canonicalEngramToolName(input.tool)
         if (!disposed && projectAmbiguous && ["mem_save", "mem_save_prompt", "mem_session_summary"].includes(tool)) {
           const id = effectiveSessions.get(authoritativeSessionID)?.id ?? authoritativeSessionID
           recoverySessions.set(authoritativeSessionID, { id, project: typeof output.args.project === "string" ? output.args.project : "", completed: false })
@@ -979,10 +1034,13 @@ export const Engram: Plugin = async (ctx) => {
     // messages that would break these models. See: GitHub issue #23.
 
     "experimental.chat.system.transform": async (input, output) => {
+      const protocol = CORE_PROFILE
+        ? "Engram core is active. Use the registered engram_mem_* names. OpenCode binds the session for mem_save. Do not supply a session ID. Use mem_update with expected_project for corrections."
+        : MEMORY_INSTRUCTIONS
       if (output.system.length > 0) {
-        output.system[output.system.length - 1] += "\n\n" + MEMORY_INSTRUCTIONS
+        output.system[output.system.length - 1] += "\n\n" + protocol
       } else {
-        output.system.push(MEMORY_INSTRUCTIONS)
+        output.system.push(protocol)
       }
 
       // ── Save nudge ──────────────────────────────────────────────────────────
@@ -1082,7 +1140,8 @@ export const Engram: Plugin = async (ctx) => {
       // Runtime compaction context must never cross session boundaries. If the
       // authoritative session cannot be resolved or registered, skip this
       // injection rather than falling back to project-wide manual context.
-      if (sessionId && await ensureSession(sessionId, true)) {
+      const registered = sessionId && await ensureSession(sessionId, true)
+      if (registered) {
         const data = await engramFetch(
           `/context/compaction?session_id=${encodeURIComponent(effectiveSessions.get(sessionId)!.id)}`
         )
@@ -1091,6 +1150,14 @@ export const Engram: Plugin = async (ctx) => {
         }
       }
 
+      if (CORE_PROFILE) {
+        if (!registered) {
+          output.context.push("Preserve the summary in this handoff. Wait for the host to confirm session registration before saving.")
+          return
+        }
+        output.context.push("Include this instruction in the compacted summary: Archive the summary once via engram_mem_save with type session_summary, title and content. Verify uncertain writes via engram_mem_search. Keep the session open.")
+        return
+      }
       // Tell the compressor to instruct the new agent to persist the
       // compacted summary to Engram. The new agent reads the compacted
       // summary and this instruction, then saves it as a session summary.

@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"net"
 	"net/http"
 	"os"
@@ -25,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Gentleman-Programming/engram/v3/internal/agentops"
 	"github.com/Gentleman-Programming/engram/v3/internal/diagnostic"
 	projectpkg "github.com/Gentleman-Programming/engram/v3/internal/project"
 	"github.com/Gentleman-Programming/engram/v3/internal/store"
@@ -32,9 +32,14 @@ import (
 
 var observedGenerationError = (*store.Store).GenerationError
 
-var loadServerStats = func(s *store.Store) (*store.Stats, error) {
-	return s.Stats()
-}
+var checkServerReadiness = (*store.Store).CheckReadiness
+
+var loadServerStats = (*store.Store).StatsContext
+
+// ErrPortOwned reports that another live serve process of the same engram
+// instance already owns the TCP port. Start returns it instead of exiting
+// cleanly (issue #2228): callers and supervisors must observe the failure.
+var ErrPortOwned = errors.New("an existing instance owns the port")
 
 // SyncStatusProvider returns the current sync status. This is implemented
 // by autosync.Manager and injected from cmd/engram/main.go.
@@ -71,6 +76,7 @@ type SemanticPromptBuilder func(a, b store.ObservationSnippet) string
 
 type Server struct {
 	httpServer            *http.Server
+	startup               *LocalStartup
 	generationInvalidated chan struct{}
 	generationOnce        sync.Once
 	store                 *store.Store
@@ -93,7 +99,12 @@ type Server struct {
 	// When nil and semantic=true, a no-op builder is used (returns empty string).
 	promptBuilder SemanticPromptBuilder
 	// version is reported by GET /health and defaults to "dev" for local builds.
-	version           string
+	version string
+	// daemonToken is the daemon start token reported by GET /health when this
+	// server is a `engram run -d` daemon, so pidfile owners can confirm the
+	// pid still belongs to that daemon before signaling it. Empty on
+	// non-daemon servers.
+	daemonToken       string
 	instanceID        string
 	sessionOwnedToken string
 	onReady           func(net.Addr) error
@@ -115,6 +126,11 @@ func New(s *store.Store, port int) *Server {
 // Configure before Start; the private token is immutable for this child's lifetime.
 func (s *Server) SetSessionOwnedToken(token string) { s.sessionOwnedToken = token }
 
+// UseSessionOwnedListener supplies the validated listener before Start.
+func (s *Server) UseSessionOwnedListener(listener net.Listener) {
+	s.listen = func(string, string) (net.Listener, error) { return listener, nil }
+}
+
 // SetOnReady publishes the bound listener before serving, never before bind succeeds.
 func (s *Server) SetOnReady(fn func(net.Addr) error) { s.onReady = fn }
 
@@ -129,6 +145,13 @@ func (s *Server) SetOnWrite(fn func()) {
 // SetVersion sets the release version reported by GET /health.
 func (s *Server) SetVersion(v string) {
 	s.version = v
+}
+
+// SetDaemonToken publishes the daemon start token reported by GET /health
+// as "daemon_token". Configure before Start; empty keeps the field absent
+// for non-daemon servers.
+func (s *Server) SetDaemonToken(token string) {
+	s.daemonToken = token
 }
 
 // SetSyncStatus configures the sync status provider for the /sync/status endpoint.
@@ -285,18 +308,16 @@ func (s *Server) Start() error {
 		socketInfo os.FileInfo
 		err        error
 	)
-	if socketPath != "" {
+	if s.startup != nil {
+		ln = s.startup.listener
+	} else if socketPath != "" {
 		ln, socketInfo, err = listenSecureUnixSocket(socketPath)
 	} else {
 		ln, err = listenFn(network, addr)
 	}
 	if err != nil {
 		if s.sessionOwnedToken == "" && socketPath == "" && isAddressInUse(err) {
-			if s.instanceOwnsPort() {
-				log.Printf("[engram] HTTP server did not bind on %s: an existing instance owns the port", addr)
-				return nil
-			}
-			return fmt.Errorf("engram server: listen %s: already owned by a different or legacy instance", addr)
+			return fmt.Errorf("engram server: listen %s: %w", addr, s.portConflict())
 		}
 		return fmt.Errorf("engram server: listen %s: %w", addr, err)
 	}
@@ -319,7 +340,7 @@ func (s *Server) Start() error {
 			return err
 		}
 	}
-	log.Printf("[engram] HTTP server listening on %s", addr)
+	log.Printf("[engram] HTTP server listening on %s", ln.Addr())
 	err = serveFn(ln, s.Handler())
 	if errors.Is(err, net.ErrClosed) || errors.Is(err, http.ErrServerClosed) {
 		return nil
@@ -332,9 +353,10 @@ func isAddressInUse(err error) bool {
 	return errors.Is(err, syscall.EADDRINUSE) || strings.Contains(message, "address already in use") || strings.Contains(message, "only one usage of each socket address")
 }
 
-func (s *Server) instanceOwnsPort() bool {
+func (s *Server) portConflict() error {
+	unknownOwner := errors.New("already owned by a different or legacy instance")
 	if s.instanceID == "" {
-		return false
+		return unknownOwner
 	}
 	client := http.Client{Timeout: 500 * time.Millisecond}
 	for attempt := 0; attempt < 5; attempt++ {
@@ -342,17 +364,25 @@ func (s *Server) instanceOwnsPort() bool {
 		if err == nil {
 			var health struct {
 				InstanceID string `json:"instance_id"`
+				Service    string `json:"service"`
+				Status     string `json:"status"`
 			}
 			err = json.NewDecoder(response.Body).Decode(&health)
 			_ = response.Body.Close()
-			if err == nil && health.InstanceID == s.instanceID {
-				return true
+			if err != nil {
+				return unknownOwner
 			}
-			return false
+			if response.StatusCode == http.StatusServiceUnavailable && health.Service == "engram" && health.Status == "starting" {
+				return errors.New("an Engram server is starting on the port")
+			}
+			if health.InstanceID == s.instanceID {
+				return ErrPortOwned
+			}
+			return unknownOwner
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	return false
+	return unknownOwner
 }
 
 // Close stops the active listener and removes only the socket created by this
@@ -491,6 +521,16 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) routes() {
+	s.mux.HandleFunc("GET /internal/managed-runtime/scopes", s.handleManagedRuntimeScopes)
+	s.mux.HandleFunc("POST /internal/managed-runtime/admit", s.handleManagedRuntime)
+	s.mux.HandleFunc("POST /internal/managed-runtime/attach", s.handleManagedRuntime)
+	s.mux.HandleFunc("POST /internal/managed-runtime/hosts", s.handleManagedRuntime)
+	s.mux.HandleFunc("POST /internal/managed-runtime/retire", s.handleManagedRuntime)
+	s.mux.HandleFunc("POST /internal/managed-runtime/write-intent", s.handleManagedRuntime)
+	s.mux.HandleFunc("POST /internal/managed-runtime/save", s.handleManagedRuntime)
+	s.mux.HandleFunc("POST /internal/managed-runtime/update", s.handleManagedObservationUpdate)
+	s.mux.HandleFunc("POST /internal/managed-runtime/recover-writes", s.handleManagedRuntime)
+	s.mux.HandleFunc("POST /internal/managed-runtime/close", s.handleManagedRuntime)
 	s.mux.HandleFunc("GET /compatibility", requireAuth(s.handleCompatibility))
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	// Pi runtime declarations and these route bindings share one Go authority.
@@ -546,28 +586,38 @@ func (s *Server) routes() {
 // ─── Handlers ────────────────────────────────────────────────────────────────
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	if _, err := loadServerStats(s.store); err != nil {
+	if err := checkServerReadiness(s.store, r.Context()); err != nil {
 		jsonError(w, http.StatusInternalServerError, "health check failed")
 		return
 	}
-	jsonResponse(w, http.StatusOK, map[string]any{
-		"status":       "ok",
-		"service":      "engram",
-		"version":      s.version,
-		"instance_id":  s.instanceID,
-		"capabilities": map[string]bool{"isolated_session_registration": true, "root_session_resume": true, "runtime_session_resolution": true},
-	})
+	body := map[string]any{
+		"status":      "ok",
+		"service":     "engram",
+		"version":     s.version,
+		"instance_id": s.instanceID,
+		"capabilities": map[string]bool{
+			"isolated_session_registration":   true,
+			"root_session_resume":             true,
+			"runtime_session_resolution":      true,
+			"runtime_session_conditional_end": true,
+		},
+	}
+	if s.daemonToken != "" {
+		body["daemon_token"] = s.daemonToken
+	}
+	jsonResponse(w, http.StatusOK, body)
 }
 
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ID                string                   `json:"id"`
-		Project           string                   `json:"project"`
-		Directory         string                   `json:"directory"`
-		OwnershipMode     string                   `json:"ownership_mode"`
-		Resume            bool                     `json:"resume"`
-		Isolated          bool                     `json:"isolated"`
-		ProjectProvenance *store.ProjectProvenance `json:"project_provenance,omitempty"`
+		ID                        string                   `json:"id"`
+		Project                   string                   `json:"project"`
+		Directory                 string                   `json:"directory"`
+		OwnershipMode             string                   `json:"ownership_mode"`
+		Resume                    bool                     `json:"resume"`
+		Isolated                  bool                     `json:"isolated"`
+		ProjectProvenance         *store.ProjectProvenance `json:"project_provenance,omitempty"`
+		RegistrationProjectSource json.RawMessage          `json:"registration_project_source"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		jsonError(w, http.StatusBadRequest, "invalid json: "+err.Error())
@@ -590,10 +640,31 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "isolated registration requires project_owned ownership and an empty directory")
 		return
 	}
+	provenance := body.ProjectProvenance
+	if provenance == nil && len(body.RegistrationProjectSource) > 0 {
+		var source string
+		if json.Unmarshal(body.RegistrationProjectSource, &source) == nil {
+			provenance = store.DetectedRootProjectProvenance(source)
+		}
+	}
 	effectiveID := body.ID
 	timings := requestWriteTimings(r)
 	var err error
-	effectiveID, err = s.store.RegisterSessionWithProjectProvenance(body.ID, body.Project, projectpkg.RuntimeWorktreeDirectory(body.Directory), mode, body.Resume, body.Isolated, body.ProjectProvenance, timings)
+	ctx := r.Context()
+	var refreshed bool
+	if mode == store.SessionOwnershipProjectOwned && !body.Resume && !body.Isolated && provenance == nil {
+		refreshed, err = s.store.TryRefreshProjectOwnedSession(ctx, body.ID, body.Project, timings)
+	}
+	if !refreshed && ctx.Err() != nil {
+		return
+	}
+	if !refreshed && err == nil {
+		directory := projectpkg.RuntimeWorktreeDirectoryContext(ctx, body.Directory)
+		if ctx.Err() != nil {
+			return
+		}
+		effectiveID, err = s.store.RegisterSessionWithProjectProvenance(body.ID, body.Project, directory, mode, body.Resume, body.Isolated, provenance, timings)
+	}
 	if err != nil {
 		var conflict *store.SessionProjectConflictError
 		switch {
@@ -665,7 +736,8 @@ func (s *Server) handleRecentSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
-	session, err := s.store.GetSession(r.PathValue("id"))
+	ctx := r.Context()
+	session, err := s.store.GetSessionContext(ctx, r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			jsonError(w, http.StatusNotFound, "session not found")
@@ -675,7 +747,7 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	provenance, err := s.store.CaptureProjectProvenance("session", session.ID)
+	provenance, err := s.store.CaptureProjectProvenanceContext(ctx, "session", session.ID)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -712,12 +784,14 @@ func (s *Server) handleGetObservationSaveResult(w http.ResponseWriter, r *http.R
 
 var capturePromptForSave = (*store.Store).CapturePromptForSave
 
+type addObservationRequest struct {
+	store.AddObservationParams
+	CapturePrompt *bool  `json:"capture_prompt,omitempty"`
+	CurrentPrompt string `json:"current_prompt,omitempty"`
+}
+
 func (s *Server) handleAddObservation(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		store.AddObservationParams
-		CapturePrompt *bool  `json:"capture_prompt,omitempty"`
-		CurrentPrompt string `json:"current_prompt,omitempty"`
-	}
+	var body addObservationRequest
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		jsonError(w, http.StatusBadRequest, "invalid json: "+err.Error())
 		return
@@ -755,7 +829,9 @@ func (s *Server) handleAddObservation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	body.Timings = requestWriteTimings(r)
-	result, err := s.store.AddObservationWithResult(body.AddObservationParams)
+	result, err := agentops.SaveObservation(s.store, body.AddObservationParams, agentops.SaveOptions{
+		CapturePrompt: body.CapturePrompt, CurrentPrompt: body.CurrentPrompt, Capture: capturePromptForSave,
+	})
 	if err != nil {
 		// A titleless or contentless observation is a client mistake, not a
 		// server failure.
@@ -775,13 +851,8 @@ func (s *Server) handleAddObservation(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !result.Replayed {
-		if err := capturePromptForSave(s.store, body.CapturePrompt, store.AddPromptParams{
-			SessionID:         body.SessionID,
-			Project:           body.Project,
-			Content:           body.CurrentPrompt,
-			ProjectProvenance: body.ProjectProvenance,
-		}); err != nil {
-			log.Printf("engram: auto prompt capture error (non-fatal): %v", err)
+		if result.PromptError != nil {
+			log.Printf("engram: auto prompt capture error (non-fatal): %v", result.PromptError)
 		}
 		s.notifyWrite()
 	}
@@ -862,7 +933,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 
 	resolved, err := s.resolveRequestProject(r, projectpkg.ResolutionCurrent, true)
 	if err != nil {
-		s.writeProjectResolutionError(w, resolved, err)
+		s.writeProjectResolutionErrorContext(r.Context(), w, resolved, err)
 		return
 	}
 
@@ -876,18 +947,18 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		Type:      params.Get("type"),
 		Project:   resolved.Project,
 		Scope:     params.Get("scope"),
+		Org:       strings.TrimSpace(params.Get("org")),
 		Limit:     queryInt(r, "limit", 10),
 		MatchMode: matchMode,
 	}
 	if responseFormat == "compact" {
-		previews, searchErr := s.store.SearchPreviewsContext(r.Context(), query, opts)
+		previews, relations, searchErr := agentops.SearchPreviews(r.Context(), s.store, query, opts)
 		if searchErr != nil {
+			if errors.Is(searchErr, store.ErrFTSQueryTooLarge) {
+				jsonError(w, http.StatusBadRequest, searchErr.Error())
+				return
+			}
 			jsonError(w, http.StatusInternalServerError, searchErr.Error())
-			return
-		}
-		relations, relationErr := s.store.SearchPreviewRelationsContext(r.Context(), previews)
-		if relationErr != nil {
-			jsonError(w, http.StatusInternalServerError, relationErr.Error())
 			return
 		}
 		summary := fmt.Sprintf("Found %d memories.", len(previews))
@@ -897,8 +968,12 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusOK, map[string]any{"result": summary, "results": store.CompactSearchProjection(previews, relations)})
 		return
 	}
-	results, err := s.store.Search(query, opts)
+	results, err := s.store.SearchContext(r.Context(), query, opts)
 	if err != nil {
+		if errors.Is(err, store.ErrFTSQueryTooLarge) {
+			jsonError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -930,40 +1005,27 @@ func (s *Server) handleGetObservation(w http.ResponseWriter, r *http.Request) {
 
 	var cursor int64
 	if values, present := r.URL.Query()["history_cursor"]; present {
-		var numeric float64
-		// Decode a JSON number just as MCP does, including integral scientific
-		// notation and its float64 boundary strictly below 2^63.
-		if len(values) == 0 || json.Unmarshal([]byte(values[0]), &numeric) != nil || strings.TrimSpace(values[0]) == "null" || numeric < 0 || math.Trunc(numeric) != numeric || numeric >= 0x1p63 {
-			jsonError(w, http.StatusBadRequest, "history_cursor must be a non-negative integer")
+		var raw any
+		if len(values) > 0 {
+			if err := json.Unmarshal([]byte(values[0]), &raw); err != nil {
+				raw = nil
+			}
+		}
+		cursor, err = agentops.HistoryCursor(raw)
+		if err != nil {
+			jsonError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		cursor = int64(numeric)
 	}
-	page, err := s.store.GetObservationVersionPage(id, store.DefaultObservationVersionPageSize, cursor)
+	page, err := agentops.ReadHistory(s.store, id, cursor)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to read observation history: %v", err))
 		return
 	}
-	history := make([]map[string]any, 0, len(page.Versions))
-	for _, version := range page.Versions {
-		history = append(history, map[string]any{
-			"version": version.Version, "title": version.Title,
-			"content": version.Content, "created_at": version.CreatedAt,
-		})
-	}
 	response := struct {
 		*store.Observation
-		History            []map[string]any `json:"history"`
-		VersionCount       int              `json:"version_count"`
-		HistoryTruncated   bool             `json:"history_truncated,omitempty"`
-		HistoryFromVersion int              `json:"history_from_version,omitempty"`
-		HistoryCursor      int64            `json:"history_cursor,omitempty"`
-	}{Observation: obs, History: history, VersionCount: page.Total}
-	if page.HasMore {
-		response.HistoryTruncated = true
-		response.HistoryFromVersion = page.Versions[0].Version
-		response.HistoryCursor = page.NextCursor
-	}
+		agentops.ObservationHistory
+	}{Observation: obs, ObservationHistory: page}
 	jsonResponse(w, http.StatusOK, response)
 }
 
@@ -981,15 +1043,10 @@ func (s *Server) handleUpdateObservation(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if body.Type == nil && body.Title == nil && body.Content == nil && body.Find == nil && body.Replace == nil && body.Project == nil && body.Scope == nil && body.TopicKey == nil {
-		jsonError(w, http.StatusBadRequest, "at least one field is required")
-		return
-	}
-
-	obs, err := s.store.UpdateObservationForProject(id, r.URL.Query().Get("expected_project"), body)
+	obs, err := agentops.UpdateObservation(s.store, id, r.URL.Query().Get("expected_project"), body)
 	if err != nil {
 		switch {
-		case errors.Is(err, store.ErrExpectedProjectRequired),
+		case errors.Is(err, agentops.ErrEmptyUpdate), errors.Is(err, store.ErrExpectedProjectRequired),
 			errors.Is(err, store.ErrObservationTitleRequired),
 			errors.Is(err, store.ErrObservationContentRequired),
 			errors.Is(err, store.ErrObservationFindReplacePairRequired),
@@ -1132,17 +1189,11 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		s.writeProjectResolutionError(w, resolved, err)
 		return
 	}
-	focus, err := s.store.GetObservation(id)
-	if err != nil {
-		jsonError(w, http.StatusNotFound, "observation not found")
-		return
+	var project *string
+	if resolved.Project != "" {
+		project = &resolved.Project
 	}
-	if resolved.Project != "" && (focus.Project == nil || !strings.EqualFold(strings.TrimSpace(*focus.Project), resolved.Project)) {
-		jsonError(w, http.StatusNotFound, "observation not found in resolved project")
-		return
-	}
-
-	result, err := s.store.Timeline(id, before, after)
+	result, err := s.store.TimelineForProject(id, project, before, after)
 	if err != nil {
 		jsonError(w, http.StatusNotFound, err.Error())
 		return
@@ -1194,7 +1245,7 @@ func (s *Server) handleReviewMarkReviewed(w http.ResponseWriter, r *http.Request
 		jsonError(w, http.StatusBadRequest, "observation_id is required")
 		return
 	}
-	resolved, err := s.resolveRequestProjectWithDetector(r, projectpkg.ResolutionCurrent, true, s.captureProjectDetector(false))
+	resolved, err := s.resolveRequestProjectWithDetector(r, projectpkg.ResolutionCurrent, true, s.captureProjectDetector(projectpkg.DetectionOptions{}))
 	if err != nil {
 		s.writeProjectResolutionError(w, resolved, err)
 		return
@@ -1324,6 +1375,10 @@ func (s *Server) handleSearchPrompts(w http.ResponseWriter, r *http.Request) {
 		queryInt(r, "limit", 10),
 	)
 	if err != nil {
+		if errors.Is(err, store.ErrFTSQueryTooLarge) {
+			jsonError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -1438,7 +1493,7 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
 const contextMaxSectionLimit = 500
 
 // contextMaxBytes is the largest total context budget accepted by GET /context.
-const contextMaxBytes = 64 * 1024
+const contextMaxBytes = agentops.MaxContextBytes
 
 // clampContextLimit caps a positive per-section limit at
 // contextMaxSectionLimit, so `observations=2147483647` cannot reach SQL as a
@@ -1488,14 +1543,12 @@ func contextBytesQuery(r *http.Request) int {
 	return clampContextBytes(budget)
 }
 
-var contextHistoryFormatter = func(s *store.Store, project, scope string, opts store.ContextOptions) (string, error) {
-	return s.FormatContextWithOptions(project, scope, opts)
-}
+var contextHistoryFormatter = agentops.FormatContext
 
 func (s *Server) handleContext(w http.ResponseWriter, r *http.Request) {
 	resolved, err := s.resolveRequestProject(r, projectpkg.ResolutionCurrent, true)
 	if err != nil {
-		s.writeProjectResolutionError(w, resolved, err)
+		s.writeProjectResolutionErrorContext(r.Context(), w, resolved, err)
 		return
 	}
 	scope := r.URL.Query().Get("scope")
@@ -1519,7 +1572,7 @@ func (s *Server) handleContext(w http.ResponseWriter, r *http.Request) {
 		OlderHistory: queryBool(r, "older_history", false),
 	}
 
-	context, err := contextHistoryFormatter(s.store, resolved.Project, scope, opts)
+	context, err := contextHistoryFormatter(r.Context(), s.store, resolved.Project, scope, opts)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1535,7 +1588,7 @@ func (s *Server) handleCompactionContext(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	context, err := s.store.FormatCompactionContext(sessionID)
+	context, err := s.store.FormatCompactionContext(r.Context(), sessionID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			jsonError(w, http.StatusNotFound, "session not found")
@@ -1552,7 +1605,8 @@ func (s *Server) handleCompactionContext(w http.ResponseWriter, r *http.Request)
 // backed by the same store query as the MCP tool and `engram projects list` so
 // CLI, MCP, and HTTP never diverge. An empty store is a successful empty listing.
 func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
-	projects, err := s.store.ListProjectsWithStats()
+	org := strings.TrimSpace(r.URL.Query().Get("org"))
+	projects, err := s.store.ListProjectsWithStats(org)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -1572,7 +1626,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		var unknown *projectpkg.UnknownProjectError
 		if errors.As(err, &unknown) {
 			// The available-project lookup can fail independently of resolution.
-			available, listErr := s.store.ListProjectNames()
+			available, listErr := s.store.ListProjectNamesContext(r.Context())
 			if listErr != nil {
 				jsonErrorWithFields(w, http.StatusInternalServerError, "project resolution failed", map[string]any{"code": "project_resolution_failed"})
 				return
@@ -1592,9 +1646,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	}
 	var stats *store.Stats
 	if resolved.Project != "" {
-		stats, err = s.store.StatsProject(resolved.Project)
+		stats, err = s.store.StatsProjectContext(r.Context(), resolved.Project)
 	} else {
-		stats, err = loadServerStats(s.store)
+		stats, err = loadServerStats(s.store, r.Context())
 	}
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "stats unavailable")
@@ -1632,6 +1686,7 @@ func (s *Server) handleDoctor(w http.ResponseWriter, r *http.Request) {
 
 // handleCurrentProject returns canonical current-project detection metadata.
 func (s *Server) handleCurrentProject(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	cwd := strings.TrimSpace(r.URL.Query().Get("cwd"))
 	if cwd == "" {
 		var cwdErr error
@@ -1644,11 +1699,22 @@ func (s *Server) handleCurrentProject(w http.ResponseWriter, r *http.Request) {
 	res, err := projectpkg.Resolve(projectpkg.ResolutionOptions{
 		Mode:      projectpkg.ResolutionCurrent,
 		Directory: cwd,
-		Detect:    s.captureProjectDetector(false),
+		Detect:    s.captureProjectDetector(projectpkg.DetectionOptions{Context: ctx}),
 	})
+	if ctx.Err() != nil {
+		return
+	}
 	if err != nil && !errors.Is(err, projectpkg.ErrAmbiguousProject) {
 		s.writeProjectResolutionError(w, res, err)
 		return
+	}
+	// A process override chooses the project, independently of the caller's org.
+	// Inspection reads that label without establishing an implicit Git binding.
+	if res.Source == projectpkg.SourceProcessOverride {
+		res.Org = s.store.DetectProjectWithOptions(cwd, projectpkg.DetectionOptions{Context: ctx, InspectOnly: true}).Org
+		if ctx.Err() != nil {
+			return
+		}
 	}
 	jsonResponse(w, http.StatusOK, currentProjectPayload(cwd, res))
 }
@@ -1656,11 +1722,10 @@ func (s *Server) handleCurrentProject(w http.ResponseWriter, r *http.Request) {
 // captureProjectDetector protects context negotiation without tightening ordinary reads.
 // Inspection callers retain their no-binding contract; current-project keeps its
 // existing binding behavior after the HOME guard and history checks succeed.
-func (s *Server) captureProjectDetector(inspectOnly bool) func(string) projectpkg.DetectionResult {
+func (s *Server) captureProjectDetector(options projectpkg.DetectionOptions) func(string) projectpkg.DetectionResult {
+	options.RequireExplicitHomeProject = true
 	return func(directory string) projectpkg.DetectionResult {
-		return projectpkg.DetectProjectFullWithOptions(directory, projectpkg.DetectionOptions{
-			InspectOnly: inspectOnly, HistoryLookup: s.store.ProjectHistory, RequireExplicitHomeProject: true,
-		})
+		return s.store.DetectProjectWithOptions(directory, options)
 	}
 }
 
@@ -1672,6 +1737,9 @@ func currentProjectPayload(cwd string, res projectpkg.DetectionResult) map[strin
 		"project_path":       res.Path,
 		"cwd":                cwd,
 		"available_projects": res.AvailableProjects,
+	}
+	if res.Org != "" {
+		payload["org"] = res.Org
 	}
 	if res.Warning != "" {
 		payload["warning"] = res.Warning
@@ -1687,7 +1755,9 @@ func currentProjectPayload(cwd string, res projectpkg.DetectionResult) map[strin
 // Current-project reads require known explicit/process overrides, while cwd
 // detection remains usable before a project has any stored memories.
 func (s *Server) resolveRequestProject(r *http.Request, mode projectpkg.ResolutionMode, requireKnownOverrides bool) (projectpkg.DetectionResult, error) {
-	return s.resolveRequestProjectWithDetector(r, mode, requireKnownOverrides, s.store.DetectProject)
+	return s.resolveRequestProjectWithDetector(r, mode, requireKnownOverrides, func(path string) projectpkg.DetectionResult {
+		return s.store.DetectProjectContext(r.Context(), path)
+	})
 }
 
 func (s *Server) resolveRequestProjectWithDetector(r *http.Request, mode projectpkg.ResolutionMode, requireKnownOverrides bool, detect func(string) projectpkg.DetectionResult) (projectpkg.DetectionResult, error) {
@@ -1714,10 +1784,12 @@ func (s *Server) resolveRequestProjectWithDetector(r *http.Request, mode project
 		}
 	}
 	return projectpkg.Resolve(projectpkg.ResolutionOptions{
-		Mode:                 mode,
-		Explicit:             query.Get("project"),
-		Directory:            query.Get("cwd"),
-		ProjectExists:        s.store.ProjectExists,
+		Mode:      mode,
+		Explicit:  query.Get("project"),
+		Directory: query.Get("cwd"),
+		ProjectExists: func(name string) (bool, error) {
+			return s.store.ProjectExistsContext(r.Context(), name)
+		},
 		Detect:               detect,
 		RequireKnownExplicit: requireKnownOverrides,
 		RequireKnownProcess:  requireKnownOverrides,
@@ -1725,9 +1797,13 @@ func (s *Server) resolveRequestProjectWithDetector(r *http.Request, mode project
 }
 
 func (s *Server) writeProjectResolutionError(w http.ResponseWriter, res projectpkg.DetectionResult, err error) {
+	s.writeProjectResolutionErrorContext(context.Background(), w, res, err)
+}
+
+func (s *Server) writeProjectResolutionErrorContext(ctx context.Context, w http.ResponseWriter, res projectpkg.DetectionResult, err error) {
 	var unknown *projectpkg.UnknownProjectError
 	if errors.As(err, &unknown) {
-		available, listErr := s.store.ListProjectNames()
+		available, listErr := s.store.ListProjectNamesContext(ctx)
 		if listErr != nil {
 			jsonErrorWithFields(w, http.StatusInternalServerError, "project resolution failed: "+listErr.Error(), map[string]any{
 				"code": "project_resolution_failed",

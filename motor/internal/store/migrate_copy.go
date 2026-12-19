@@ -3,9 +3,11 @@ package store
 import (
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -32,7 +34,17 @@ type copyEntry struct {
 // client and keep both directories under exclusive control throughout copying
 // and subsequent promotion. On failure a newly created output is retained, never
 // removed; it must not be admitted as a usable store.
-func MigrateCopy(source, output string, confirmed bool) (result *MigrateCopyResult, err error) {
+func MigrateCopy(source, output string, confirmed bool) (*MigrateCopyResult, error) {
+	return migrateCopy(source, output, confirmed, false)
+}
+
+// MigrateCopyWithV340Diagnostics adds a schema comparison on catalog
+// rejection. Migration admission and successful results are unchanged.
+func MigrateCopyWithV340Diagnostics(source, output string, confirmed bool) (*MigrateCopyResult, error) {
+	return migrateCopy(source, output, confirmed, true)
+}
+
+func migrateCopy(source, output string, confirmed, diagnoseV340 bool) (result *MigrateCopyResult, err error) {
 	if !confirmed {
 		return nil, fmt.Errorf("--confirm-quiescent is required; stop every source client first")
 	}
@@ -112,7 +124,7 @@ func MigrateCopy(source, output string, confirmed bool) (result *MigrateCopyResu
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	checkErr := copyValidateDB(db)
+	checkErr := copyValidateDB(db, diagnoseV340)
 	closeErr := db.Close()
 	if err = errors.Join(checkErr, closeErr); err != nil {
 		return nil, err
@@ -347,6 +359,11 @@ func copyCatalog(db *sql.DB) (map[string]copyCatalogObject, error) {
 		if e = rows.Scan(&name, &o.Kind, &o.Table, &o.SQL); e != nil {
 			return nil, e
 		}
+		// SQLite trigger names can collide with index/table names. A name-keyed
+		// map must not discard an unknown object before exact comparison.
+		if _, exists := out[name]; exists {
+			return nil, fmt.Errorf("unsupported database catalog; duplicate object name")
+		}
 		o.SQL = copySQLWhitespace(o.SQL)
 		out[name] = o
 	}
@@ -356,11 +373,11 @@ func copyCatalog(db *sql.DB) (map[string]copyCatalogObject, error) {
 	return out, rows.Close()
 }
 
-// Supported catalogs are the complete current migration catalog and the 3.3.2
-// catalog: local git v3.3.2 -> b81ea5e differs only by session_finalizations and
-// the two superseded_by_sync_id columns. Schema version equality alone is never
+// Supported catalogs are the current migration catalog, the existing derived
+// legacy compatibility shape originally based on the v3.3.2 -> b81ea5e diff,
+// and frozen complete v3.1.0/v3.4.0/v3.6.0 catalogs. Schema version equality alone is never
 // admission. Unknown objects, columns, triggers and constraints fail closed.
-func copyValidateDB(db *sql.DB) error {
+func copyValidateDB(db *sql.DB, diagnoseV340 bool) error {
 	var v int
 	if e := db.QueryRow("PRAGMA user_version").Scan(&v); e != nil {
 		return e
@@ -386,6 +403,24 @@ func copyValidateDB(db *sql.DB) error {
 		return errors.Join(e, ref.Close())
 	}
 	current, e := copyCatalog(ref)
+	var managed map[string]copyCatalogObject
+	var managedWithFingerprint map[string]copyCatalogObject
+	var managedWithPayload map[string]copyCatalogObject
+	if _, hasManaged := actual["managed_runtime_generations"]; e == nil && hasManaged {
+		if _, e = ref.Exec(managedRuntimeSchema); e == nil {
+			managed, e = copyCatalog(ref)
+		}
+		if e == nil {
+			if _, e = ref.Exec(managedRuntimeFingerprintMigration); e == nil {
+				managedWithFingerprint, e = copyCatalog(ref)
+			}
+		}
+		if e == nil {
+			if _, e = ref.Exec(managedRuntimePayloadMigration); e == nil {
+				managedWithPayload, e = copyCatalog(ref)
+			}
+		}
+	}
 	e = errors.Join(e, ref.Close())
 	if e != nil {
 		return e
@@ -403,6 +438,50 @@ func copyValidateDB(db *sql.DB) error {
 	if reflect.DeepEqual(actual, current) {
 		return nil
 	}
+	for _, profile := range []map[string]copyCatalogObject{managed, managedWithFingerprint, managedWithPayload} {
+		for name, object := range profile {
+			object.SQL = copyNormalizeDDL(object.SQL)
+			profile[name] = object
+		}
+		if profile != nil && reflect.DeepEqual(actual, profile) {
+			return nil
+		}
+	}
+
+	// The immediately preceding catalog differs only by this derived index.
+	// Compare whole catalogs, never admit arbitrary optional objects.
+	withoutEvidence := maps.Clone(current)
+	delete(withoutEvidence, "sync_chunk_delete_evidence")
+	delete(withoutEvidence, "sqlite_autoindex_sync_chunk_delete_evidence_1")
+	if reflect.DeepEqual(actual, withoutEvidence) {
+		return nil
+	}
+	// A complete pre-org/pre-delete-evidence state can already have the modern
+	// FTS and project indexes. Derive that atomic migration delta from current,
+	// keeping every other object and constraint exact; missing stable indexes
+	// must fail here, before ordinary startup could recreate them.
+	beforeOrg := maps.Clone(withoutEvidence)
+	delete(beforeOrg, "idx_obs_org")
+	observation := beforeOrg["observations"]
+	observation.SQL = strings.Replace(observation.SQL, "org TEXT,", "", 1)
+	beforeOrg["observations"] = observation
+	if reflect.DeepEqual(actual, beforeOrg) {
+		return nil
+	}
+	// The digest pins every normalized object (kind, owner and SQL), not merely
+	// object names or a set of independently optional migration differences.
+	// Its complete migration-produced catalog and provenance live in testdata.
+	encoded, e := json.Marshal(actual)
+	if e != nil {
+		return e
+	}
+	historicalDigest := fmt.Sprintf("%x", sha256.Sum256(encoded))
+	if historicalDigest == "1f217c73a6f4949a5e84e92a5e79c5096e3e18e1c4e8f97b0af9067d6d1abf95" ||
+		historicalDigest == "01b3bb3b2c114bd2ddf0ddb7ccdc40b664afb2ef4490de583739f414b3e07037" ||
+		historicalDigest == "a87cdab7fc92a46ba15f45cf985d09afc45e0f93e34fc39bf01bacd63803e811" ||
+		historicalDigest == "5b37d018b943bbcc238390f07e5c6ac96638a736da9d81f30f045664f9f9a2da" {
+		return nil
+	}
 	delete(current, "session_finalizations")
 	delete(current, "sqlite_autoindex_session_finalizations_1")
 	for _, name := range []string{"observations", "sync_delete_tombstones"} {
@@ -413,7 +492,16 @@ func copyValidateDB(db *sql.DB) error {
 	if reflect.DeepEqual(actual, current) {
 		return nil
 	}
-	return fmt.Errorf("unsupported database catalog; use a core supporting this store's exact shape")
+	delete(current, "sync_chunk_delete_evidence")
+	delete(current, "sqlite_autoindex_sync_chunk_delete_evidence_1")
+	if reflect.DeepEqual(actual, current) {
+		return nil
+	}
+	unsupported := errors.New("unsupported database catalog; use a core supporting this store's exact shape")
+	if diagnoseV340 {
+		return withV340CatalogDifference(unsupported, actual)
+	}
+	return unsupported
 }
 
 // Normalize only whitespace outside quoted SQL; literal default/trigger values
@@ -460,6 +548,11 @@ func copyNormalizeDDL(ddl string) string {
 	if start < 0 || !strings.HasSuffix(ddl, ")") {
 		return ddl
 	}
+	header := ddl[:start+1]
+	// SQLite quotes this known table name after its rebuild/rename migration.
+	if strings.TrimSpace(ddl[:start]) == `CREATE TABLE "sync_chunks"` {
+		header = "CREATE TABLE sync_chunks ("
+	}
 	body := ddl[start+1 : len(ddl)-1]
 	var parts []string
 	depth := 0
@@ -495,7 +588,7 @@ func copyNormalizeDDL(ddl string) string {
 	}
 	parts = append(parts, strings.TrimSpace(body[last:]))
 	sort.Strings(parts)
-	return ddl[:start+1] + strings.Join(parts, ",") + ",)"
+	return header + strings.Join(parts, ",") + ",)"
 }
 
 // migrateCopyReadOnlyDSN opens the copied database read-only. Like storeDSN,

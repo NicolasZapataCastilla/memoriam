@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,9 +42,109 @@ func TestCmdSetupHelpAnyPositionShowsProtocolFlagAndSkipsStdin(t *testing.T) {
 		if !strings.Contains(stdout, "--protocol") {
 			t.Fatalf("args=%v: usage output missing literal --protocol: %q", args, stdout)
 		}
+		if !strings.Contains(stdout, "--native-windows-prompt=enable|disable") {
+			t.Fatalf("args=%v: usage output missing managed native Claude setup: %q", args, stdout)
+		}
 		if !strings.Contains(stdout, "plugin >= 0.1.1") {
 			t.Fatalf("args=%v: usage output missing Claude Code plugin floor: %q", args, stdout)
 		}
+	}
+}
+
+func TestCmdSetupNativePromptRejectsConflictingOptions(t *testing.T) {
+	stubRuntimeHooks(t)
+	stubExitWithPanic(t)
+	cfg := testConfig(t)
+	oldSetter := setupSetClaudeWindowsNativePrompt
+	t.Cleanup(func() { setupSetClaudeWindowsNativePrompt = oldSetter })
+	calls := 0
+	setupSetClaudeWindowsNativePrompt = func(bool) error {
+		calls++
+		return nil
+	}
+	enable := "--native-windows-prompt=enable"
+	extended := "--windows-pretooluse=extended"
+	for _, args := range [][]string{
+		{"codex", enable},
+		{"claude-code", "--native-windows-prompt"},
+		{"claude-code", "--native-windows-prompt=status"},
+		{"claude-code", enable, "--native-windows-prompt=disable"},
+		{"claude-code", enable, "--mcp-only"},
+		{"claude-code", enable, "--protocol=slim"},
+		{"claude-code", enable, "--allow-memory-writes"},
+		{"claude-code", enable, "--wrong"},
+		{"claude-code", extended},
+		{"claude-code", "--native-windows-prompt=disable", extended},
+		{"claude-code", enable, "--windows-pretooluse"},
+		{"claude-code", enable, "--windows-pretooluse=invalid"},
+		{"claude-code", enable, extended, extended},
+	} {
+		calls = 0
+		withArgs(t, append([]string{"engram", "setup"}, args...)...)
+		_, stderr, recovered := captureOutputAndRecover(t, func() { cmdSetup(cfg) })
+		if calls != 0 {
+			t.Fatalf("args=%v: invalid arguments reached the native prompt setter %d times", args, calls)
+		}
+		if _, ok := recovered.(exitCode); !ok || !strings.Contains(stderr, "engram setup claude-code --native-windows-prompt=enable|disable") {
+			t.Fatalf("args=%v: expected validation error, panic=%v stderr=%q", args, recovered, stderr)
+		}
+	}
+}
+
+func TestCmdSetupNativePromptWithExtendedGuardDispatch(t *testing.T) {
+	stubRuntimeHooks(t)
+	stubExitWithPanic(t)
+	cfg := testConfig(t)
+	oldSetter := setupSetClaudeWindowsExtendedGuard
+	t.Cleanup(func() { setupSetClaudeWindowsExtendedGuard = oldSetter })
+	calls := 0
+	setupSetClaudeWindowsExtendedGuard = func() error {
+		calls++
+		return nil
+	}
+	withArgs(t, "engram", "setup", "claude-code", "--windows-pretooluse=extended", "--native-windows-prompt=enable")
+	stdout, stderr, recovered := captureOutputAndRecover(t, func() { cmdSetup(cfg) })
+	if calls != 1 || recovered != nil || stderr != "" || !strings.Contains(stdout, "extended PreToolUse deadline enabled") {
+		t.Fatalf("extended guard setup = (%d calls, %q, %q, %v)", calls, stdout, stderr, recovered)
+	}
+}
+
+func TestCmdSetupNativePromptDispatch(t *testing.T) {
+	stubRuntimeHooks(t)
+	stubExitWithPanic(t)
+	cfg := testConfig(t)
+	oldSetter := setupSetClaudeWindowsNativePrompt
+	t.Cleanup(func() { setupSetClaudeWindowsNativePrompt = oldSetter })
+	for _, tc := range []struct {
+		name   string
+		mode   string
+		enable bool
+		err    error
+	}{
+		{name: "enable", mode: "enable", enable: true},
+		{name: "disable", mode: "disable", enable: false},
+		{name: "setter error", mode: "disable", err: errors.New("cannot select managed Bash")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []bool
+			setupSetClaudeWindowsNativePrompt = func(enable bool) error {
+				calls = append(calls, enable)
+				return tc.err
+			}
+			withArgs(t, "engram", "setup", "claude-code", "--native-windows-prompt="+tc.mode)
+			stdout, stderr, recovered := captureOutputAndRecover(t, func() { cmdSetup(cfg) })
+			if len(calls) != 1 || calls[0] != tc.enable {
+				t.Fatalf("native prompt setter calls = %v, want [%v]", calls, tc.enable)
+			}
+			if tc.err != nil {
+				if recovered != exitCode(1) || stdout != "" || !strings.Contains(stderr, tc.err.Error()) {
+					t.Fatalf("setter failure = (%q, %q, %v)", stdout, stderr, recovered)
+				}
+			} else if recovered != nil || stderr != "" ||
+				stdout != "Claude Code Windows native prompt hook "+tc.mode+"d.\n" {
+				t.Fatalf("setter success = (%q, %q, %v)", stdout, stderr, recovered)
+			}
+		})
 	}
 }
 
@@ -52,19 +153,19 @@ func TestCmdSetupMCPOnly(t *testing.T) {
 	stubExitWithPanic(t)
 	cfg := testConfig(t)
 
-	oldEnsure := setupEnsureClaudeCodeUserMCP
-	t.Cleanup(func() { setupEnsureClaudeCodeUserMCP = oldEnsure })
+	oldEnsure := setupEnsureMCPOnly
+	t.Cleanup(func() { setupEnsureMCPOnly = oldEnsure })
 
 	t.Run("success", func(t *testing.T) {
 		called := false
-		setupEnsureClaudeCodeUserMCP = func() error {
-			called = true
-			return nil
+		setupEnsureMCPOnly = func(agent string) (string, error) {
+			called = agent == "claude-code"
+			return "registered", nil
 		}
 
 		withArgs(t, "engram", "setup", "claude-code", "--mcp-only")
 		stdout, stderr, recovered := captureOutputAndRecover(t, func() { cmdSetup(cfg) })
-		if recovered != nil || stdout != "" || stderr != "" {
+		if recovered != nil || stdout != "registered\n" || stderr != "" {
 			t.Fatalf("success panic=%v stdout=%q stderr=%q", recovered, stdout, stderr)
 		}
 		if !called {
@@ -73,20 +174,37 @@ func TestCmdSetupMCPOnly(t *testing.T) {
 	})
 
 	t.Run("invalid slug", func(t *testing.T) {
-		setupEnsureClaudeCodeUserMCP = func() error {
-			t.Fatal("MCP-only setup must reject an invalid slug before ensuring")
-			return nil
-		}
-
-		withArgs(t, "engram", "setup", "codex", "--mcp-only")
+		setupEnsureMCPOnly = setup.EnsureMCPOnly
+		withArgs(t, "engram", "setup", "pi", "--mcp-only")
 		_, stderr, recovered := captureOutputAndRecover(t, func() { cmdSetup(cfg) })
 		if _, ok := recovered.(exitCode); !ok || !strings.Contains(stderr, "--mcp-only requires claude-code") {
 			t.Fatalf("invalid slug panic=%v stderr=%q", recovered, stderr)
 		}
 	})
 
+	for _, args := range [][]string{
+		{"--mcp-only"},
+		{"codex", "--mcp-only", "--unknown"},
+		{"opencode", "--mcp-only", "extra"},
+		{"codex", "--protocol=slim", "--mcp-only"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			setupEnsureMCPOnly = func(agent string) (string, error) {
+				if agent != "" {
+					t.Fatalf("invalid flags reached setup for %s", agent)
+				}
+				return setup.EnsureMCPOnly(agent)
+			}
+			withArgs(t, append([]string{"engram", "setup"}, args...)...)
+			_, stderr, recovered := captureOutputAndRecover(t, func() { cmdSetup(cfg) })
+			if _, ok := recovered.(exitCode); !ok || !strings.Contains(stderr, "--mcp-only") {
+				t.Fatalf("invalid MCP-only invocation: panic=%v stderr=%q", recovered, stderr)
+			}
+		})
+	}
+
 	t.Run("ensure failure", func(t *testing.T) {
-		setupEnsureClaudeCodeUserMCP = func() error { return errors.New("MCP config unavailable") }
+		setupEnsureMCPOnly = func(string) (string, error) { return "", errors.New("MCP config unavailable") }
 
 		withArgs(t, "engram", "setup", "claude-code", "--mcp-only")
 		_, stderr, recovered := captureOutputAndRecover(t, func() { cmdSetup(cfg) })

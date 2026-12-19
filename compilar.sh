@@ -8,7 +8,7 @@ export GOROOT="$H\\go" GOPATH="$H\\gopath" GOCACHE="$H\\gocache" GOMODCACHE="$H\
 export GOTOOLCHAIN=local CGO_ENABLED=0
 export PATH="$AQUI/herramientas/go/bin:$PATH"
 
-VERSION_BASE="3.6.2"
+VERSION_BASE="3.8.0"
 mkdir -p "$AQUI/dist"
 cd "$AQUI/motor"
 go build -trimpath -buildvcs=false \

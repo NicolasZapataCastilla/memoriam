@@ -91,7 +91,7 @@ func TestCodexResumeBindsEndedHostContinuation(t *testing.T) {
 	}
 	useLegacyLocalHookEndpoint(t, endpoint.URL)
 	startup, _ := json.Marshal(codexPromptInput{SessionID: "ended-host", CWD: root})
-	if id := runCodexLifecycle("codex-register", startup, endpoint.URL); id != "ended-host:resume:2" {
+	if id := runCodexLifecycle("codex-register", startup, endpoint.URL, false).SessionID; id != "ended-host:resume:2" {
 		t.Fatalf("startup = %q", id)
 	}
 	input := []byte(`{"session_id":"ended-host","cwd":` + strconv.Quote(root) + `,"tool_name":"mcp__engram__mem_save","tool_input":{"session_id":"model-forged","title":"resume","content":"resume"}}`)
@@ -170,7 +170,7 @@ func TestCodexResumeLifecycleUsesConfirmedBinding(t *testing.T) {
 	_ = response.Body.Close()
 	input, _ := json.Marshal(codexPromptInput{CWD: root, SessionID: "host", Prompt: "resumed prompt"})
 	for _, phase := range []string{"codex-register", "codex-resolve"} {
-		if id := runCodexLifecycle(phase, input, endpoint.URL); id != "host:resume:2" {
+		if id := runCodexLifecycle(phase, input, endpoint.URL, false).SessionID; id != "host:resume:2" {
 			t.Fatalf("%s effective id = %q", phase, id)
 		}
 	}
@@ -184,9 +184,9 @@ func TestCodexResumeLifecycleUsesConfirmedBinding(t *testing.T) {
 		t.Fatalf("resolution/prompt registered: %d registrations", before)
 	}
 	missing, _ := json.Marshal(codexPromptInput{CWD: root, SessionID: "missing"})
-	_ = runCodexLifecycle("codex-session-end", missing, endpoint.URL)
-	_ = runCodexLifecycle("codex-session-end", input, endpoint.URL)
-	_ = runCodexLifecycle("codex-session-end", input, endpoint.URL)
+	runCodexLifecycle("codex-session-end", missing, endpoint.URL, false)
+	runCodexLifecycle("codex-session-end", input, endpoint.URL, false)
+	runCodexLifecycle("codex-session-end", input, endpoint.URL, false)
 	if registrations.Load() != before {
 		t.Fatal("close registered a session")
 	}
@@ -409,6 +409,57 @@ func TestCodexUserPromptSubsequentMessageSharesDeadlineAndPersistsOnce(t *testin
 		t.Fatalf("prompt posts = %d, want one dispatch per call without retry", got)
 	}
 }
+
+// A Codex UserPromptSubmit reply reaches the model only through
+// hookSpecificOutput.additionalContext - the field the Claude Code plugin has
+// used since #653. A top-level systemMessage renders to the terminal as a
+// user-facing warning and is never delivered to the model (issue #2526).
+func TestCodexUserPromptReminderUsesModelVisibleContext(t *testing.T) {
+	now := time.Date(2026, 2, 20, 12, 0, 0, 0, time.UTC)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/project/current":
+			_, _ = io.WriteString(w, `{"project":"engram","project_source":"git_root"}`)
+		case "/health":
+			codexMockHealth(w)
+		case "/runtime-sessions/resolve":
+			codexMockResolved(w, r)
+		case "/prompts":
+			w.WriteHeader(http.StatusNoContent)
+		case "/sessions/s":
+			_, _ = io.WriteString(w, `{"started_at":"2026-02-20T11:40:00Z"}`)
+		case "/observations":
+			_, _ = io.WriteString(w, `[{"created_at":"2026-02-20T11:40:00Z"}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	stateDir := t.TempDir()
+	input := []byte(`{"cwd":"C:/work","session_id":"s","prompt":"remind me"}`)
+	_ = runCodexUserPromptSubmit(input, server.URL, stateDir, func() time.Time { return now })
+	output := string(runCodexUserPromptSubmit(input, server.URL, stateDir, func() time.Time { return now }))
+
+	var reply struct {
+		HookSpecificOutput struct {
+			HookEventName     string `json:"hookEventName"`
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+		SystemMessage string `json:"systemMessage"`
+	}
+	if err := json.Unmarshal([]byte(output), &reply); err != nil {
+		t.Fatalf("reminder output = %q, want valid JSON: %v", output, err)
+	}
+	if reply.SystemMessage != "" || strings.Contains(output, "systemMessage") {
+		t.Errorf("reminder output = %q - systemMessage shows the user a warning and never reaches the model (issue #2526)", output)
+	}
+	if reply.HookSpecificOutput.HookEventName != "UserPromptSubmit" ||
+		!strings.Contains(reply.HookSpecificOutput.AdditionalContext, "MEMORY REMINDER") {
+		t.Errorf("reminder output = %q, want the reminder in hookSpecificOutput.additionalContext", output)
+	}
+}
+
 func TestCodexUserPromptProjectAuthorityMatchesUnixJQ(t *testing.T) {
 	now := time.Date(2026, 2, 20, 12, 0, 0, 0, time.UTC)
 	cases := []struct {
@@ -766,5 +817,18 @@ func TestCodexJSONToleratesResponseCloseError(t *testing.T) {
 	}
 	if decoded["project"] != "engram" || requests != 1 || closes != 1 {
 		t.Fatalf("decoded=%q requests=%d closes=%d, want one successful request and close", decoded["project"], requests, closes)
+	}
+}
+
+func TestCoreHostPromptBootstrap(t *testing.T) {
+	t.Setenv("ENGRAM_PROFILE", "core")
+	codex := runCodexUserPromptSubmit([]byte(`{"session_id":"profile"}`), "", t.TempDir(), time.Now)
+	if !json.Valid(codex) {
+		t.Fatal("invalid Codex hook JSON")
+	}
+	for _, message := range []string{string(codex), claudeWindowsPromptBootstrap()} {
+		if !strings.Contains(message, "mem_context") || strings.Contains(message, "ToolSearch") || strings.Contains(message, "mem_session_") {
+			t.Fatal(message)
+		}
 	}
 }

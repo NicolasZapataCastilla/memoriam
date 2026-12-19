@@ -17,6 +17,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -32,6 +33,15 @@ import (
 	"github.com/Gentleman-Programming/engram/v3/internal/mcp"
 )
 
+// ClaudeWindowsExtendedGuardArg selects the confirmation budget paired with the
+// managed Claude hook's ten-second host deadline.
+const ClaudeWindowsExtendedGuardArg = "--windows-extended-confirmation"
+
+// ClaudeWindowsExtendedGuardConfirmation leaves three seconds for host overhead.
+const ClaudeWindowsExtendedGuardConfirmation = 7 * time.Second
+
+type claudeSetupRunner func(string, ...string) ([]byte, error)
+
 var (
 	runtimeGOOS  = runtime.GOOS
 	userHomeDir  = os.UserHomeDir
@@ -43,7 +53,8 @@ var (
 	runCommandWithContext = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 		return command.NewContext(ctx, name, args...).CombinedOutput()
 	}
-	openCodeReadFile = func(path string) ([]byte, error) {
+	runClaudeProfileCommand = runClaudeProfileProcess
+	openCodeReadFile        = func(path string) ([]byte, error) {
 		return openCodeFS.ReadFile(path)
 	}
 	statFn                             = os.Stat
@@ -61,7 +72,7 @@ var (
 	injectCodexMCPFn                   = injectCodexMCP
 	injectCodexMemoryConfigFn          = injectCodexMemoryConfig
 	addClaudeCodeAllowlistFn           = AddClaudeCodeAllowlist
-	writeClaudeCodeUserMCPFn           = writeClaudeCodeUserMCP
+	writeClaudeCodeUserMCPFn           = ensureClaudeCodeUserMCP
 	createClaudeCodeUserMCPFn          = createClaudeCodeUserMCP
 
 	// resolveMiseNodeVersionFn resolves the active Node version managed by mise.
@@ -97,7 +108,7 @@ const claudeCodePluginListTimeout = 2 * time.Second // bounds only the read-only
 const openCodeSubagentStatuslinePlugin = "opencode-subagent-statusline"
 
 const (
-	piGentleEngramPackage             = "npm:gentle-engram@0.6.0"
+	piGentleEngramPackage             = "npm:gentle-engram@0.9.0"
 	piLegacyGentleEngramPackage       = "npm:gentle-engram@0.1.8"
 	piPreviousGentleEngramPackage     = "npm:gentle-engram@0.1.11"
 	piPriorGentleEngramPackage        = "npm:gentle-engram@0.1.12"
@@ -147,7 +158,11 @@ const windowsHookCommandMarkerPrefix = "# engram-windows-hook-command-v1: "
 // Engram command. installCodex resolves the command before it writes any setup
 // state so Windows cannot persist a PATH-dependent fallback.
 func codexEngramBlockStr(command string) string {
-	return "[mcp_servers.engram]\ncommand = " + fmt.Sprintf("%q", command) + "\nargs = [\"mcp\", \"--tools=agent\"]"
+	return formatCodexEngramBlock(command, "--tools=agent")
+}
+
+func formatCodexEngramBlock(command, toolFlag string) string {
+	return fmt.Sprintf("[mcp_servers.engram]\ncommand = %q\nargs = [\"mcp\", %q]", command, toolFlag)
 }
 
 const memoryProtocolMarkdown = `## Engram Persistent Memory — Protocol
@@ -289,12 +304,12 @@ func piAgentDir() string {
 }
 
 func installPi() (*Result, error) {
-	if _, err := runCommand("pi", "install", piGentleEngramPackage); err != nil {
+	agentDir := piAgentDir()
+	settingsPath := filepath.Join(agentDir, "settings.json")
+	if err := installPiPackage(settingsPath); err != nil {
 		return nil, fmt.Errorf("install %s: %w", piGentleEngramPackage, err)
 	}
 
-	agentDir := piAgentDir()
-	settingsPath := filepath.Join(agentDir, "settings.json")
 	files := 0
 
 	// ensurePiNpmCommand must run before ensurePiPackageSettings so that a single
@@ -337,15 +352,17 @@ func ensurePiPackageSettings(settingsPath string) (bool, error) {
 		var pkg string
 		if err := json.Unmarshal(raw, &pkg); err == nil {
 			switch pkg {
-			case piLegacyGentleEngramPackage, piPreviousGentleEngramPackage, piPriorGentleEngramPackage, piPredecessorGentleEngramPackage, piFormerGentleEngramPackage, piEarlierGentleEngramPackage, piPriorReleaseGentleEngramPackage, piLastReleaseGentleEngramPackage, "npm:gentle-engram@0.4.0", "npm:gentle-engram@0.4.1", "npm:gentle-engram@0.4.2", "npm:gentle-engram@0.5.0", "npm:gentle-engram@0.5.1":
-				changed = true
-				continue
 			case piGentleEngramPackage:
 				if hasGentleEngramPackage {
 					changed = true
 					continue
 				}
 				hasGentleEngramPackage = true
+			default:
+				if isPiManagedPackage(pkg) {
+					changed = true
+					continue
+				}
 			}
 		}
 		updatedPackages = append(updatedPackages, raw)
@@ -996,43 +1013,48 @@ func installClaudeCode() (*Result, error) {
 		}
 	}
 
-	// Step 1: Add marketplace (idempotent — if already added, claude will say so)
-	addOut, err := runCommand(claudeBin, "plugin", "marketplace", "add", claudeCodeMarketplace)
-	addOutputStr := strings.TrimSpace(string(addOut))
+	managed, release, err := protectManagedClaudeMarketplace(claudeBin)
 	if err != nil {
-		// If marketplace is already added, that's fine
-		if !strings.Contains(addOutputStr, "already") {
-			return nil, fmt.Errorf("marketplace add failed: %s", addOutputStr)
+		return nil, err
+	}
+	defer release()
+	run := claudeOrdinarySetupRunner(managed)
+	if !managed {
+		// Add marketplace (idempotent — if already added, claude will say so).
+		addOut, err := run(claudeBin, "plugin", "marketplace", "add", claudeCodeMarketplace)
+		addOutputStr := strings.TrimSpace(string(addOut))
+		if err != nil && (errors.Is(err, context.DeadlineExceeded) || !strings.Contains(addOutputStr, "already")) {
+			return nil, claudeSetupCommandError("marketplace add failed", addOutputStr, err)
 		}
 	}
 
 	// Step 2: Install the plugin
-	installOut, err := runCommand(claudeBin, "plugin", "install", "engram")
+	installOut, err := run(claudeBin, "plugin", "install", "engram")
 	installOutputStr := strings.TrimSpace(string(installOut))
 	if err != nil {
 		// If plugin is already installed, that's fine
-		if !strings.Contains(installOutputStr, "already") {
-			return nil, fmt.Errorf("plugin install failed: %s", installOutputStr)
+		if errors.Is(err, context.DeadlineExceeded) || !strings.Contains(installOutputStr, "already") {
+			return nil, claudeSetupCommandError("plugin install failed", installOutputStr, err)
 		}
 	}
 
 	// An existing installation is not necessarily current. Refresh the catalog
 	// before updating the cached plugin, regardless of install's exit status.
 	if strings.Contains(installOutputStr, "already") {
-		updateOut, updateErr := runCommand(claudeBin, "plugin", "marketplace", "update", "engram")
+		updateOut, updateErr := run(claudeBin, "plugin", "marketplace", "update", "engram")
 		if updateErr != nil {
-			return nil, fmt.Errorf("marketplace update failed: %s", strings.TrimSpace(string(updateOut)))
+			return nil, claudeSetupCommandError("marketplace update failed", strings.TrimSpace(string(updateOut)), updateErr)
 		}
-		updateOut, updateErr = runCommand(claudeBin, "plugin", "update", "engram@engram", "--scope", "user")
+		updateOut, updateErr = run(claudeBin, "plugin", "update", "engram@engram", "--scope", "user")
 		if updateErr != nil {
-			return nil, fmt.Errorf("plugin update failed: %s", strings.TrimSpace(string(updateOut)))
+			return nil, claudeSetupCommandError("plugin update failed", strings.TrimSpace(string(updateOut)), updateErr)
 		}
 	}
 
 	// Step 3: Claude CLI owns user-scope MCP writes. Engram only reads the
 	// documented config structure to make this idempotent and verify the result.
 	mcpConfigured := false
-	if err := writeClaudeCodeUserMCPFn(); err != nil {
+	if err := writeClaudeCodeUserMCPFn(run); err != nil {
 		// Non-fatal: the plugin installs, but MCP tools remain unavailable until
 		// Claude can register the user-scope server.
 		fmt.Fprintf(os.Stderr, "warning: could not register Claude Code user MCP server (%s): %v\n", ClaudeCodeUserMCPPath(), err)
@@ -1047,6 +1069,13 @@ func installClaudeCode() (*Result, error) {
 		Destination:   claudeCodeConfigRoot(home),
 		MCPConfigured: mcpConfigured,
 	}, nil
+}
+
+func claudeSetupCommandError(label, output string, err error) error {
+	if output == "" || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%s: %w", label, err)
+	}
+	return fmt.Errorf("%s: %s", label, output)
 }
 
 // claudeCodeConfigRoot returns the Claude Code config directory: honors
@@ -1074,12 +1103,6 @@ func ClaudeCodeUserMCPPath() string {
 		return filepath.Join(home, ".claude.json")
 	}
 	return filepath.Join(claudeCodeConfigRoot(home), ".claude.json")
-}
-
-// writeClaudeCodeUserMCP is retained as the normal setup seam. It delegates all
-// registration writes to Claude CLI through EnsureClaudeCodeUserMCP.
-func writeClaudeCodeUserMCP() error {
-	return EnsureClaudeCodeUserMCP()
 }
 
 func createClaudeCodeUserMCP(string, []byte, os.FileMode) error {
@@ -1155,7 +1178,7 @@ func inspectClaudeCodeUserMCP(command string) (claudeCodeMCPState, error) {
 	return claudeCodeMCPConflict, nil
 }
 
-func claudeCodeExpectedEngramCommand() (string, error) {
+func resolveAbsoluteEngramCommand() (string, error) {
 	exe, err := osExecutable()
 	if err != nil {
 		return "", fmt.Errorf("resolve binary path: %w", err)
@@ -1163,11 +1186,8 @@ func claudeCodeExpectedEngramCommand() (string, error) {
 	return claudeCodeEngramCommand(exe)
 }
 
-// EnsureClaudeCodeUserMCP registers an absent user-scope server through Claude
-// CLI, verifies it by re-reading Claude's config, and never overwrites a
-// pre-existing registration.
-func EnsureClaudeCodeUserMCP() error {
-	command, err := claudeCodeExpectedEngramCommand()
+func ensureClaudeCodeUserMCP(run claudeSetupRunner) error {
+	command, err := resolveAbsoluteEngramCommand()
 	if err != nil {
 		return err
 	}
@@ -1187,7 +1207,7 @@ func EnsureClaudeCodeUserMCP() error {
 		return fmt.Errorf("locate claude CLI: %w", err)
 	}
 	addArgs := []string{"mcp", "add", "--transport", "stdio", "--scope", "user", "engram", "--", command, "mcp", "--tools=agent"}
-	if _, addErr := runCommand(claudeBin, addArgs...); addErr != nil {
+	if _, addErr := run(claudeBin, addArgs...); addErr != nil {
 		state, inspectErr := inspectClaudeCodeUserMCP(command)
 		if inspectErr != nil {
 			return fmt.Errorf("claude MCP add failed: %w; recheck failed: %v", addErr, inspectErr)
@@ -1211,7 +1231,7 @@ func EnsureClaudeCodeUserMCP() error {
 	} else if state == claudeCodeMCPConflict {
 		verification = fmt.Errorf("verify Claude Code MCP registration: registered entry conflicts with expected stdio command")
 	}
-	if _, rollbackErr := runCommand(claudeBin, "mcp", "remove", "engram", "--scope", "user"); rollbackErr != nil {
+	if _, rollbackErr := run(claudeBin, "mcp", "remove", "engram", "--scope", "user"); rollbackErr != nil {
 		return fmt.Errorf("%v; rollback Claude MCP registration: %w", verification, rollbackErr)
 	}
 	return verification
@@ -1228,6 +1248,22 @@ func ClaudeCodeSettingsPath() string {
 // permissions.allow so Claude Code doesn't prompt for confirmation on each call.
 // Idempotent: skips tools already present in the list.
 func AddClaudeCodeAllowlist() error {
+	return addClaudeCodePermissionTools(claudeCodeMCPTools)
+}
+
+// AddClaudeCodeMemoryWriteAllowlist is an explicit, finite permission opt-in.
+// Keep this list independent of profiles: new tools must not widen prior consent.
+func AddClaudeCodeMemoryWriteAllowlist() error {
+	tools := map[string]bool{
+		"mem_save": true, "mem_update": true, "mem_review": true,
+		"mem_save_prompt": true, "mem_pin": true, "mem_unpin": true,
+		"mem_session_summary": true, "mem_session_start": true, "mem_session_end": true,
+		"mem_capture_passive": true, "mem_judge": true, "mem_compare": true,
+	}
+	return addClaudeCodePermissionTools(claudeCodePermissionTools(tools))
+}
+
+func addClaudeCodePermissionTools(tools []string) error {
 	settingsPath := ClaudeCodeSettingsPath()
 
 	// Read existing settings (or start fresh)
@@ -1245,6 +1281,10 @@ func AddClaudeCodeAllowlist() error {
 		}
 	}
 
+	if config == nil {
+		return fmt.Errorf("parse settings: expected an object")
+	}
+
 	// Parse or create permissions block
 	var permissions map[string]json.RawMessage
 	if raw, exists := config["permissions"]; exists {
@@ -1253,6 +1293,10 @@ func AddClaudeCodeAllowlist() error {
 		}
 	} else {
 		permissions = make(map[string]json.RawMessage)
+	}
+
+	if permissions == nil {
+		return fmt.Errorf("parse permissions: expected an object")
 	}
 
 	// Parse or create allow list
@@ -1271,7 +1315,7 @@ func AddClaudeCodeAllowlist() error {
 
 	// Add only missing tools
 	added := 0
-	for _, tool := range claudeCodeMCPTools {
+	for _, tool := range tools {
 		if !existing[tool] {
 			allowList = append(allowList, tool)
 			added++

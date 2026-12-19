@@ -146,9 +146,15 @@ func TestHookExternalProjectRouting(t *testing.T) {
 					scope := map[string]any{"id": "host", "directory": cwd, "project": project}
 					switch action {
 					case "claude-pre-tool-use":
+						if !external {
+							scope["registration_project_source"] = "dir_basename"
+						}
 						scope["ownership_mode"] = "project_owned"
 						add("POST", "/sessions", scope)
 					case "codex-register":
+						if !external {
+							scope["registration_project_source"] = "dir_basename"
+						}
 						scope["resume"] = true
 						add("POST", "/sessions", scope)
 					case "codex-session-end":
@@ -169,7 +175,13 @@ func TestHookExternalProjectRouting(t *testing.T) {
 				}
 				switch action {
 				case "codex-user-prompt-submit":
-					expected, _ := json.Marshal(map[string]string{"systemMessage": codexToolSearchMessage})
+					// The bootstrap carries model-visible context; a systemMessage would only warn the user.
+					expected, _ := json.Marshal(map[string]map[string]string{
+						"hookSpecificOutput": {
+							"hookEventName":     "UserPromptSubmit",
+							"additionalContext": codexToolSearchMessage,
+						},
+					})
 					if stdout.String() != string(expected) {
 						t.Errorf("prompt output=%q want %q", stdout.String(), expected)
 					}

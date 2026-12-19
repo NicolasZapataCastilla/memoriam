@@ -31,12 +31,13 @@ func (s *Server) handlePromptCaptureDecision(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	content := strings.TrimSpace(*body.Content)
-	if content == "" || strings.HasPrefix(content, "<task-notification>") || strings.HasPrefix(content, "<agent-message") {
+	if content == "" || strings.HasPrefix(content, "<task-notification>") || strings.HasPrefix(content, "<agent-message") ||
+		strings.HasPrefix(content, "<system-reminder>") || strings.HasPrefix(content, "<ci-monitor-event>") {
 		jsonResponse(w, http.StatusOK, map[string]any{"decision": "skip"})
 		return
 	}
 	cwd := strings.TrimSpace(*body.Cwd)
-	res, err := projectpkg.Resolve(projectpkg.ResolutionOptions{Mode: projectpkg.ResolutionCurrent, Directory: cwd, Detect: s.captureProjectDetector(true)})
+	res, err := projectpkg.Resolve(projectpkg.ResolutionOptions{Mode: projectpkg.ResolutionCurrent, Directory: cwd, Detect: s.captureProjectDetector(projectpkg.DetectionOptions{InspectOnly: true})})
 	if err != nil {
 		s.writeProjectResolutionError(w, res, err)
 		return

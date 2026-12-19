@@ -111,6 +111,16 @@ var (
 	}
 )
 
+// IsCanonicalProjectSource accepts the sources used by successful local hook resolution.
+func IsCanonicalProjectSource(source string) bool {
+	switch source {
+	case SourceConfig, SourceGitRemote, SourceGitRoot, SourceGitChild, SourceDirBasename, SourceProcessOverride:
+		return true
+	default:
+		return false
+	}
+}
+
 // DetectionResult carries the full output of DetectProjectFull.
 type DetectionResult struct {
 	// Project is the resolved project name. Empty when detection returns an error.
@@ -127,6 +137,12 @@ type DetectionResult struct {
 	Error error
 	// AvailableProjects is populated only when Error==ErrAmbiguousProject.
 	AvailableProjects []string
+	// Org is the optional grouping label from .engram/config.json's "org" field.
+	// Only populated when Source==SourceConfig; empty means unset (#776).
+	Org string
+
+	// repositoryID is local Git evidence for implicit capture advisories.
+	repositoryID string
 }
 
 // DetectProjectFull resolves the project for dir using a 6-case algorithm:
@@ -185,12 +201,18 @@ func detectProjectFull(dir string, options DetectionOptions, historyDirectory st
 		dir = "./" + dir
 	}
 
-	if res, ok := detectFromConfigContext(ctx, dir); ok {
+	// The requested directory's config wins regardless of the Git root.
+	if res, ok := readConfigAt(configDirectory(dir)); ok {
+		return res
+	}
+
+	inspection := inspectGitCheckoutRoot(ctx, dir)
+	if res, ok := detectFromConfigContext(ctx, dir, inspection); ok {
 		return res
 	}
 
 	// ── Cases 1 & 2: Git repository binding ─────────────────────────────
-	if res, ok := detectFromGitBinding(dir, options, historyDirectory); ok {
+	if res, ok := detectFromGitBinding(dir, options, historyDirectory, inspection); ok {
 		return res
 	}
 
@@ -216,10 +238,11 @@ func detectProjectFull(dir string, options DetectionOptions, historyDirectory st
 			return childResult
 		}
 		return DetectionResult{
-			Project: childResult.Project,
-			Source:  SourceGitChild,
-			Path:    childResult.Path,
-			Warning: "auto-promoted child repository: " + childResult.Project,
+			Project:      childResult.Project,
+			Source:       SourceGitChild,
+			Path:         childResult.Path,
+			Warning:      "auto-promoted child repository: " + childResult.Project,
+			repositoryID: childResult.repositoryID,
 		}
 	default:
 		if len(children) > 1 {
@@ -256,10 +279,15 @@ basename:
 // detectFromGitBinding preserves the first legacy Git-derived project label in
 // the repository's shared Git metadata. The binding is private to a clone and
 // shared by linked worktrees; mutable remotes are only consulted at creation.
-func detectFromGitBinding(dir string, options DetectionOptions, historyDirectory string) (DetectionResult, bool) {
+func detectFromGitBinding(dir string, options DetectionOptions, historyDirectory string, inspection *gitInspection) (DetectionResult, bool) {
 	ctx := options.detectionContext()
+	if err := ctx.Err(); err != nil {
+		return DetectionResult{Error: err}, true
+	}
 	var commonDir string
-	if options.Context == nil {
+	if inspection != nil {
+		commonDir = inspection.commonDir
+	} else if options.Context == nil {
 		commonDir = detectGitCommonDir(dir)
 	} else {
 		commonDir = detectGitCommonDirContext(ctx, dir)
@@ -267,7 +295,16 @@ func detectFromGitBinding(dir string, options DetectionOptions, historyDirectory
 	if commonDir == "" {
 		return DetectionResult{}, false
 	}
-	root := detectGitRootDirContext(ctx, dir)
+	var root string
+	if inspection != nil {
+		if inspection.gitDir == commonDir {
+			root = inspection.worktreeDir
+		} else {
+			root = repositoryRootFromCommonDir(commonDir)
+		}
+	} else {
+		root = detectGitRootDirContext(ctx, dir)
+	}
 	if root == "" {
 		return DetectionResult{
 			Source: SourceGitRoot,
@@ -290,8 +327,12 @@ func detectFromGitBinding(dir string, options DetectionOptions, historyDirectory
 		remote = detectFromGitRemoteContext(ctx, dir)
 	}
 	if remote != "" {
-		legacyProject = normalize(remote)
-		source = SourceGitRemote
+		// A remote that yields no usable project name must not replace the
+		// git-root identity with the "unknown" sentinel.
+		if named := normalize(remote); named != "unknown" {
+			legacyProject = named
+			source = SourceGitRemote
+		}
 	}
 	binding, err := readRepositoryBinding(commonDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -321,7 +362,7 @@ func detectFromGitBinding(dir string, options DetectionOptions, historyDirectory
 	if err != nil {
 		return DetectionResult{Source: source, Path: root, Error: err}, true
 	}
-	return DetectionResult{Project: binding.Project, Source: source, Path: root}, true
+	return DetectionResult{Project: binding.Project, Source: source, Path: root, repositoryID: binding.ID}, true
 }
 
 // requireHomeProject runs before history lookup or private binding publication.
@@ -368,23 +409,35 @@ func requireHomeProjectContext(parent context.Context, dir, root string) error {
 
 type configFile struct {
 	ProjectName string `json:"project_name"`
+	// Org is a free-text grouping axis orthogonal to scope (#776). Unlike
+	// ProjectName it has no canonicalization beyond trimming whitespace.
+	Org string `json:"org"`
 }
 
-func detectFromConfigContext(ctx context.Context, dir string) (DetectionResult, bool) {
-	if err := ctx.Err(); err != nil {
-		return DetectionResult{Error: err}, true
-	}
+func configDirectory(dir string) string {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		absDir = dir
 	}
-	absDir = canonicalizePath(absDir)
+	return canonicalizePath(absDir)
+}
 
+func detectFromConfigContext(ctx context.Context, dir string, inspection *gitInspection) (DetectionResult, bool) {
+	if err := ctx.Err(); err != nil {
+		return DetectionResult{Error: err}, true
+	}
+	absDir := configDirectory(dir)
 	// Project config is a project/repo lock, not a global ancestor setting. When
 	// cwd is inside git, walk upward only within the enclosing repository so a
 	// nearest subproject .engram/config.json can override the repo root without
 	// letting ~/.engram/config.json leak into nested workspaces under $HOME.
-	if worktreeRoot := canonicalizePath(detectGitWorktreeDirContext(ctx, absDir)); worktreeRoot != "" {
+	var worktreeRoot string
+	if inspection != nil {
+		worktreeRoot = inspection.worktreeDir
+	} else {
+		worktreeRoot = detectGitWorktreeDirContext(ctx, absDir)
+	}
+	if worktreeRoot = canonicalizePath(worktreeRoot); worktreeRoot != "" {
 		return readNearestConfigAtOrBelowContext(ctx, absDir, worktreeRoot)
 	}
 
@@ -418,13 +471,17 @@ func readNearestConfigAtOrBelowContext(ctx context.Context, startDir, stopDir st
 }
 
 func readConfigAt(projectDir string) (DetectionResult, bool) {
+	return readConfigAtWithReader(projectDir, os.ReadFile)
+}
+
+func readConfigAtWithReader(projectDir string, readFile func(string) ([]byte, error)) (DetectionResult, bool) {
 	configPath := filepath.Join(projectDir, ".engram", "config.json")
-	data, err := os.ReadFile(configPath)
+	data, err := readFile(configPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return DetectionResult{}, false
 		}
-		return invalidConfigResult(projectDir, fmt.Errorf("read %s: %w", configPath, err)), true
+		return DetectionResult{Source: SourceConfig, Path: projectDir, Error: &configReadError{cause: err}}, true
 	}
 
 	var cfg configFile
@@ -435,8 +492,21 @@ func readConfigAt(projectDir string) (DetectionResult, bool) {
 	if err != nil {
 		return invalidConfigResult(projectDir, err), true
 	}
-	return DetectionResult{Project: projectName, Source: SourceConfig, Path: projectDir}, true
+	return DetectionResult{Project: projectName, Source: SourceConfig, Path: projectDir, Org: strings.TrimSpace(cfg.Org)}, true
 }
+
+// configReadError distinguishes unreadable configuration from invalid content
+// while retaining the write-lock identity consumed by existing callers.
+type configReadError struct {
+	cause error
+}
+
+func (e *configReadError) Error() string {
+	return "cannot read .engram/config.json: " + e.cause.Error()
+}
+
+func (e *configReadError) Is(target error) bool { return target == ErrInvalidConfig }
+func (e *configReadError) Unwrap() error        { return e.cause }
 
 func invalidConfigResult(path string, err error) DetectionResult {
 	return DetectionResult{
@@ -463,6 +533,18 @@ func canonicalizePath(path string) string {
 // their individual checkout roots while their project identity may remain
 // shared with the primary checkout.
 func RuntimeWorktreeDirectory(dir string) string {
+	return RuntimeWorktreeDirectoryContext(context.Background(), dir)
+}
+
+// RuntimeWorktreeDirectoryContext lets callers cancel Git checkout detection.
+func RuntimeWorktreeDirectoryContext(ctx context.Context, dir string) string {
+	resolved, _ := InspectRuntimeWorktreeDirectory(ctx, dir)
+	return resolved
+}
+
+// InspectRuntimeWorktreeDirectory reports whether Git identified the checkout
+// root. On failure, it returns the canonical input directory instead.
+func InspectRuntimeWorktreeDirectory(ctx context.Context, dir string) (string, bool) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		dir = "."
@@ -470,10 +552,10 @@ func RuntimeWorktreeDirectory(dir string) string {
 	if absolute, err := filepath.Abs(dir); err == nil {
 		dir = absolute
 	}
-	if worktreeRoot := detectGitWorktreeDir(dir); worktreeRoot != "" {
-		return runtimeCanonicalizePath(worktreeRoot)
+	if worktreeRoot := detectGitWorktreeDirContext(ctx, dir); worktreeRoot != "" {
+		return runtimeCanonicalizePath(worktreeRoot), true
 	}
-	return runtimeCanonicalizePath(dir)
+	return runtimeCanonicalizePath(dir), false
 }
 
 // DirectoryIdentity compares exact directories without promoting them to a
@@ -548,16 +630,29 @@ func detectGitCommonDirContext(parent context.Context, dir string) string {
 }
 
 func gitRevParsePath(ctx context.Context, dir, argument string) string {
-	cmd := command.NewContext(ctx, "git", "-C", dir, "rev-parse", "--path-format=absolute", argument)
+	cmd := command.NewContext(ctx, "git", "-C", dir, "rev-parse", argument)
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
-	path := filepath.Clean(strings.TrimSpace(string(out)))
-	if path == "." || path == "" {
+	path := strings.TrimSpace(string(out))
+	if path == "" {
 		return ""
 	}
-	return path
+	return absoluteGitPath(dir, path)
+}
+
+// absoluteGitPath resolves a rev-parse path the way --path-format=absolute does
+// (Git 2.31+): relative output is relative to dir, and the result is the real
+// path. Older Git lacks the option, so the conversion happens here instead.
+func absoluteGitPath(dir, path string) string {
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	if absolute, err := filepath.Abs(path); err == nil {
+		path = absolute
+	}
+	return canonicalizePath(path)
 }
 
 func repositoryRootFromCommonDir(commonDir string) string {
@@ -567,12 +662,8 @@ func repositoryRootFromCommonDir(commonDir string) string {
 	return strings.TrimSuffix(commonDir, ".git")
 }
 
-// detectGitWorktreeDir returns the current checkout root for dir. Config files
+// detectGitWorktreeDirContext returns the current checkout root for dir. Config files
 // are scoped to that checkout rather than the shared repository identity root.
-func detectGitWorktreeDir(dir string) string {
-	return detectGitWorktreeDirContext(context.Background(), dir)
-}
-
 func detectGitWorktreeDirContext(parent context.Context, dir string) string {
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
@@ -620,19 +711,10 @@ func scanChildrenContext(ctx context.Context, dir string) (repos []string, timed
 			return repos, false
 		}
 		entry := entries[0]
-		if !entry.IsDir() {
+		if !IsProjectChildDirectory(entry) {
 			continue
 		}
-		name := entry.Name()
-		// Skip hidden directories (prefix ".").
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		// Skip known noise directories.
-		if noiseSet[name] {
-			continue
-		}
-		childPath := filepath.Join(dir, name)
+		childPath := filepath.Join(dir, entry.Name())
 		// Check if this child is a git repo (has a .git entry).
 		gitPath := filepath.Join(childPath, ".git")
 		if _, err := os.Stat(gitPath); err == nil {
@@ -644,6 +726,56 @@ func scanChildrenContext(ctx context.Context, dir string) (repos []string, timed
 			if len(repos) > 1 {
 				return repos, false
 			}
+		}
+	}
+}
+
+// IsProjectChildDirectory reports whether child repository discovery considers
+// this entry. A matching directory must still have a Git marker.
+func IsProjectChildDirectory(entry os.DirEntry) bool {
+	return entry.IsDir() && !strings.HasPrefix(entry.Name(), ".") && !noiseSet[entry.Name()]
+}
+
+// AmbiguousGitChildProjectCollisions checks the requested storage label after
+// discovery already found an ambiguous parent. Discovery stops at two roots
+// for ordinary callers. A write may need to account for an unlisted sibling
+// with the same normalized name, so inspect Git metadata only for names
+// that could collide with the requested label.
+func AmbiguousGitChildProjectCollisions(dir, normalized string) ([]string, error) {
+	parent, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = parent.Close() }()
+
+	var colliding []string
+	for {
+		entries, err := parent.ReadDir(32)
+		for _, entry := range entries {
+			if !IsProjectChildDirectory(entry) {
+				continue
+			}
+			candidate := normalizeAvailableProject(entry.Name())
+			if CanonicalizeProjectName(candidate) != normalized {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(dir, entry.Name(), ".git")); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				return nil, err
+			}
+			colliding = append(colliding, candidate)
+			if len(colliding) == 2 {
+				slices.Sort(colliding)
+				return colliding, nil
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
 }
@@ -701,14 +833,15 @@ func detectFromGitRemoteContext(parent context.Context, dir string) string {
 // Supported URL formats:
 //   - SSH:   git@github.com:user/repo.git
 //   - HTTPS: https://github.com/user/repo.git
+//   - Local: C:\repos\repo.git or /srv/git/repo.git
 //   - Either with or without the trailing .git suffix
 func extractRepoName(url string) string {
 	// Strip trailing .git suffix
 	url = strings.TrimSuffix(url, ".git")
 
-	// Split on both "/" and ":" to handle SSH and HTTPS uniformly
+	// Split on "/", ":", and "\\" to handle SSH, HTTPS, and Windows paths uniformly
 	parts := strings.FieldsFunc(url, func(r rune) bool {
-		return r == '/' || r == ':'
+		return r == '/' || r == ':' || r == '\\'
 	})
 	if len(parts) == 0 {
 		return ""

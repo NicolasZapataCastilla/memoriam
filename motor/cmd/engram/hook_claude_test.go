@@ -76,6 +76,150 @@ func claudeHookStdin(t *testing.T, input string, closed bool) *os.File {
 	return reader
 }
 
+func TestClaudeEndedRegistrationCannotPersistBoundWrite(t *testing.T) {
+	if testing.Short() {
+		t.Skip("invokes the Claude SessionStart bash hook")
+	}
+	for _, binary := range []string{"bash", "jq", "curl"} {
+		if _, err := exec.LookPath(binary); err != nil {
+			t.Skipf("requires %s: %v", binary, err)
+		}
+	}
+	root := t.TempDir()
+	db, err := store.New(store.FallbackConfig(filepath.Join(root, "store")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	const host = "ended-claude-host"
+	if err := db.CreateSession(host, "project-a", root); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EndSession(host, "finished"); err != nil {
+		t.Fatal(err)
+	}
+	var registrationStatus, registrations int
+	production := server.New(db, 0).Handler()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/sessions/"+host,
+			r.Method == http.MethodPost && r.URL.Path == "/runtime-sessions/resolve":
+			// The gate looks for a live continuation; none exists here.
+			production.ServeHTTP(w, r)
+		case r.URL.Path == "/project/current":
+			_, _ = w.Write([]byte(`{"project":"project-a","project_source":"config"}`))
+		case r.URL.Path == "/sessions" && r.Method == http.MethodPost:
+			var req struct {
+				ID            string `json:"id"`
+				Project       string `json:"project"`
+				Directory     string `json:"directory"`
+				OwnershipMode string `json:"ownership_mode"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("registration body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			// CreateSession made a legacy shared root: SessionStart resumes it as
+			// shared, while the gate keeps registering project_owned.
+			registrations++
+			wantMode := "project_owned"
+			if registrations == 1 {
+				wantMode = "shared"
+			}
+			if req.ID != host || req.Project != "project-a" || req.OwnershipMode != wantMode {
+				t.Errorf("registration %d = %+v, want %s", registrations, req, wantMode)
+			}
+			err := db.StartSessionWithOwnershipMode(req.ID, req.Project, req.Directory, req.OwnershipMode)
+			if !errors.Is(err, store.ErrSessionAlreadyEnded) {
+				t.Errorf("registration error = %v, want already ended", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			registrationStatus = http.StatusConflict
+			w.WriteHeader(registrationStatus)
+			_, _ = w.Write([]byte(`{"code":"session_already_ended"}`))
+		case r.URL.Path == "/context":
+			_, _ = w.Write([]byte(`{"context":""}`))
+		default:
+			t.Errorf("unexpected hook request %s %s", r.Method, r.URL)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	stubDir := filepath.Join(root, "bin")
+	if err := os.Mkdir(stubDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stub := "#!/bin/sh\nif [ \"$#\" -eq 3 ] && [ \"$1\" = setup ] && [ \"$2\" = claude-code ] && [ \"$3\" = --mcp-only ]; then exit 0; fi\nprintf 'unexpected engram invocation\\n' >&2\nexit 99\n"
+	if err := os.WriteFile(filepath.Join(stubDir, "engram"), []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	input, _ := json.Marshal(map[string]string{"session_id": host, "cwd": root})
+	cmd := exec.Command("bash", filepath.Join("..", "..", "plugin", "claude-code", "scripts", "session-start.sh"))
+	cmd.Stdin = strings.NewReader(string(input))
+	cmd.Env = append(os.Environ(), "PATH="+stubDir+string(os.PathListSeparator)+os.Getenv("PATH"), "HOME="+root, "CLAUDE_CONFIG_DIR="+filepath.Join(root, "claude"), "ENGRAM_DATA_DIR="+filepath.Join(root, "data"), "ENGRAM_URL="+server.URL, "ENGRAM_SOCKET=", "ENGRAM_PROJECT=", "ENGRAM_PORT=")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("SessionStart: %v: %s", err, out)
+	}
+	if registrationStatus != http.StatusConflict {
+		t.Fatalf("registration status = %d, want 409; hook output: %s", registrationStatus, out)
+	}
+	request, _ := json.Marshal(map[string]any{"session_id": host, "cwd": root, "tool_name": "mcp__engram__mem_save", "tool_input": map[string]any{"title": "ended host write", "content": "must not persist", "session_id": "foreign-model-session", "project": "project-a"}})
+	var hook struct {
+		HookSpecificOutput struct {
+			PermissionDecision string         `json:"permissionDecision"`
+			UpdatedInput       map[string]any `json:"updatedInput"`
+		} `json:"hookSpecificOutput"`
+	}
+	t.Setenv("ENGRAM_URL", server.URL)
+	if err := json.Unmarshal(guardClaudePreToolUse(request), &hook); err != nil {
+		t.Fatal(err)
+	}
+	if hook.HookSpecificOutput.PermissionDecision != "deny" || hook.HookSpecificOutput.UpdatedInput != nil {
+		t.Fatalf("ended host must be denied without bound input: %+v", hook)
+	}
+	// Claude does not dispatch denied tool calls to MCP.
+
+	observations, err := db.AllObservations("project-a", "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err := db.SessionObservations(host, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ended, err := db.GetSession(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ended.EndedAt == nil {
+		t.Fatal("409 registration unexpectedly reopened ended session")
+	}
+	if _, err := db.GetSession("foreign-model-session"); err == nil {
+		t.Fatal("foreign model session was created")
+	}
+	if len(observations) != 0 || len(bound) != 0 {
+		t.Fatalf("ended host write persisted %d observations after 409", len(observations))
+	}
+
+	// Direct/manual MCP calls bypass the Claude hook; this is not an agent-path write.
+	call, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "mem_save", "arguments": map[string]any{"title": "manual write", "content": "direct MCP control", "session_id": host, "project": "project-a"}}})
+	response := mcp.NewServerWithConfig(db, mcp.MCPConfig{DefaultProject: "project-a"}, nil).HandleMessage(context.Background(), call)
+	encoded, err := json.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), `"isError":true`) || !strings.Contains(string(encoded), "manual write") {
+		t.Fatalf("direct/manual MCP write result: %s", encoded)
+	}
+	observations, err = db.AllObservations("project-a", "", 100)
+	if err != nil || len(observations) != 1 {
+		t.Fatalf("direct/manual MCP persistence: count=%d, err=%v, response=%s", len(observations), err, encoded)
+	}
+}
+
 func TestCodexCallConfirmsSharedHostBeforeBinding(t *testing.T) {
 	root := t.TempDir()
 	db, err := store.New(store.FallbackConfig(filepath.Join(root, "store")))
@@ -1163,6 +1307,203 @@ func TestClaudeAdapterPersistsWritesForDistinctSameWorktreeHosts(t *testing.T) {
 	}
 	if _, err := db.GetSession("foreign-model-session"); err == nil {
 		t.Fatal("foreign model session was created")
+	}
+}
+
+func TestClaudeShellLifecyclePersistsOnlyLiveHostWrites(t *testing.T) {
+	if testing.Short() {
+		t.Skip("invokes the Claude SessionStart bash hook")
+	}
+	for _, binary := range []string{"bash", "jq", "curl"} {
+		if _, err := exec.LookPath(binary); err != nil {
+			t.Skipf("requires %s: %v", binary, err)
+		}
+	}
+	root := t.TempDir()
+	db, err := store.New(store.FallbackConfig(filepath.Join(root, "store")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	const project = "same-worktree"
+	hosts := []string{"shell-host-one", "shell-host-two"}
+	const endedHost = "shell-host-ended"
+	production := server.New(db, 0).Handler()
+	var registrations, conflicts atomic.Int64
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/project/current" {
+			_, _ = io.WriteString(w, `{"project":"same-worktree","project_source":"config"}`)
+			return
+		}
+		if r.URL.Path == "/sessions" && r.Method == http.MethodPost {
+			registrations.Add(1)
+			capture := &statusCapture{ResponseWriter: w}
+			production.ServeHTTP(capture, r)
+			if capture.status == http.StatusConflict {
+				conflicts.Add(1)
+			}
+			return
+		}
+		production.ServeHTTP(w, r)
+	}))
+	defer endpoint.Close()
+	stubDir := filepath.Join(root, "bin")
+	if err := os.Mkdir(stubDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stub := "#!/bin/sh\nif [ \"$#\" -eq 3 ] && [ \"$1\" = setup ] && [ \"$2\" = claude-code ] && [ \"$3\" = --mcp-only ]; then exit 0; fi\nexit 99\n"
+	if err := os.WriteFile(filepath.Join(stubDir, "engram"), []byte(stub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ENGRAM_URL", endpoint.URL)
+	t.Setenv("HOME", root)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "claude"))
+	t.Setenv("ENGRAM_DATA_DIR", filepath.Join(root, "data"))
+	t.Setenv("ENGRAM_SOCKET", "")
+	t.Setenv("ENGRAM_PROJECT", "")
+	t.Setenv("ENGRAM_PORT", "")
+	t.Setenv("PATH", stubDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	packageDir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := func(host string) {
+		t.Helper()
+		input, _ := json.Marshal(map[string]string{"session_id": host, "cwd": root})
+		cmd := exec.Command("bash", filepath.Join(packageDir, "..", "..", "plugin", "claude-code", "scripts", "session-start.sh"))
+		cmd.Dir = root
+		cmd.Stdin = strings.NewReader(string(input))
+		cmd.Env = os.Environ()
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("SessionStart %s: %v: %s", host, err, out)
+		}
+	}
+	for _, host := range hosts {
+		start(host)
+		row, err := db.GetSession(host)
+		if err != nil || row.EndedAt != nil {
+			t.Fatalf("SessionStart %s did not persist live session: %+v, %v", host, row, err)
+		}
+	}
+	if registered, conflicted := registrations.Load(), conflicts.Load(); registered != 2 || conflicted != 0 {
+		t.Fatalf("initial registrations = %d, conflicts = %d", registered, conflicted)
+	}
+	oldStdin, oldOutput := os.Stdin, claudeHookOutput
+	t.Cleanup(func() { os.Stdin, claudeHookOutput = oldStdin, oldOutput })
+	mcpServer := mcp.NewServerWithConfig(db, mcp.MCPConfig{DefaultProject: project}, nil)
+	dispatches := 0
+	preToolUse := func(host, title string) (string, map[string]any) {
+		t.Helper()
+		request, _ := json.Marshal(map[string]any{"session_id": host, "cwd": root, "tool_name": "mcp__engram__mem_save", "tool_input": map[string]any{"title": title, "content": title, "project": project, "session_id": "foreign-model-session"}})
+		os.Stdin = claudeHookStdin(t, string(request), false)
+		var output []byte
+		claudeHookOutput = func(data []byte) error { output = append([]byte(nil), data...); return nil }
+		cmdHook([]string{"claude-pre-tool-use"})
+		var hook struct {
+			HookSpecificOutput struct {
+				PermissionDecision string         `json:"permissionDecision"`
+				UpdatedInput       map[string]any `json:"updatedInput"`
+			} `json:"hookSpecificOutput"`
+		}
+		if err := json.Unmarshal(output, &hook); err != nil {
+			t.Fatalf("hook response %s: %v", output, err)
+		}
+		return hook.HookSpecificOutput.PermissionDecision, hook.HookSpecificOutput.UpdatedInput
+	}
+	want := map[string]map[string]int{hosts[0]: {"one first": 1, "one second": 1}, hosts[1]: {"two first": 1, "two second": 1}}
+	for _, step := range []struct{ host, title string }{{hosts[0], "one first"}, {hosts[1], "two first"}, {hosts[0], "one second"}, {hosts[1], "two second"}} {
+		decision, bound := preToolUse(step.host, step.title)
+		if decision == "deny" || bound["session_id"] != step.host || bound["project"] != project {
+			t.Fatalf("host %s decision %q, bound = %v", step.host, decision, bound)
+		}
+		call, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "mem_save", "arguments": bound}})
+		dispatches++
+		result := mcpServer.HandleMessage(context.Background(), call)
+		encoded, err := json.Marshal(result)
+		if err != nil || strings.Contains(string(encoded), `"isError":true`) || !strings.Contains(string(encoded), step.title) {
+			t.Fatalf("MCP result = %s, err = %v", encoded, err)
+		}
+	}
+	// Claude keeps the session ID on --resume (#1624): SessionStart registers a
+	// live continuation for the ended root, and writes bind to that continuation.
+	if err := db.StartSessionWithOwnershipMode(endedHost, project, root, store.SessionOwnershipProjectOwned); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EndSession(endedHost, "finished"); err != nil {
+		t.Fatal(err)
+	}
+	start(endedHost)
+	if registered, conflicted := registrations.Load(), conflicts.Load(); registered != 7 || conflicted != 0 {
+		t.Fatalf("registrations = %d, production 409s = %d", registered, conflicted)
+	}
+	continuation := endedHost + ":resume:2"
+	decision, bound := preToolUse(endedHost, "after resume")
+	if decision == "deny" || bound["session_id"] != continuation {
+		t.Fatalf("resumed host decision %q, bound %v", decision, bound)
+	}
+	call, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "mem_save", "arguments": bound}})
+	if encoded, _ := json.Marshal(mcpServer.HandleMessage(context.Background(), call)); strings.Contains(string(encoded), `"isError":true`) {
+		t.Fatalf("resumed host MCP result = %s", encoded)
+	}
+	resumedWrites, err := db.SessionObservations(continuation, 100)
+	if err != nil || len(resumedWrites) != 1 || resumedWrites[0].Title != "after resume" {
+		t.Fatalf("continuation writes = %v, err = %v", resumedWrites, err)
+	}
+	all, err := db.AllObservations(project, "", 100)
+	if err != nil || len(all) != 5 {
+		t.Fatalf("observations = %d, err = %v", len(all), err)
+	}
+	for host, expected := range want {
+		observations, err := db.SessionObservations(host, 100)
+		if err != nil || len(observations) != 2 {
+			t.Fatalf("host %s observations = %v, err = %v", host, observations, err)
+		}
+		counts := map[string]int{}
+		for _, observation := range observations {
+			counts[observation.Title]++
+		}
+		if len(counts) != len(expected) {
+			t.Fatalf("host %s titles = %v", host, counts)
+		}
+		for title, count := range expected {
+			if counts[title] != count {
+				t.Fatalf("host %s title %q count = %d", host, title, counts[title])
+			}
+		}
+	}
+	ended, err := db.GetSession(endedHost)
+	if err != nil || ended.EndedAt == nil {
+		t.Fatalf("ended row = %+v, err = %v", ended, err)
+	}
+	endedWrites, err := db.SessionObservations(endedHost, 100)
+	if err != nil || len(endedWrites) != 0 {
+		t.Fatalf("ended writes = %v, err = %v", endedWrites, err)
+	}
+	if _, err := db.GetSession("foreign-model-session"); err == nil {
+		t.Fatal("foreign model session was created")
+	}
+
+	// Roots created before Claude registered project_owned sessions are shared.
+	// Resume must keep that mode so the continuation stays resolvable.
+	const legacyHost = "shell-host-legacy-shared"
+	if err := db.CreateSession(legacyHost, project, root); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EndSession(legacyHost, "finished"); err != nil {
+		t.Fatal(err)
+	}
+	start(legacyHost)
+	legacyContinuation := legacyHost + ":resume:2"
+	decision, bound = preToolUse(legacyHost, "after legacy resume")
+	if decision == "deny" || bound["session_id"] != legacyContinuation {
+		t.Fatalf("legacy resumed host decision %q, bound %v", decision, bound)
+	}
+	resumed, err := db.GetSession(legacyContinuation)
+	if err != nil || resumed.OwnershipMode != store.SessionOwnershipShared || resumed.EndedAt != nil {
+		t.Fatalf("legacy continuation = %+v, err = %v", resumed, err)
+	}
+	if legacy, err := db.GetSession(legacyHost); err != nil || legacy.EndedAt == nil {
+		t.Fatalf("legacy root reopened: %+v, %v", legacy, err)
 	}
 }
 

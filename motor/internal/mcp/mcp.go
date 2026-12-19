@@ -6,9 +6,10 @@
 //
 // Tool profiles allow agents to load only the tools they need:
 //
-//	engram mcp                    → all 23 tools (default)
-//	engram mcp --tools=agent      → 19 tools agents actually use (per skill files)
-//	engram mcp --tools=admin      → 4 tools for TUI/CLI (delete, stats, timeline, merge)
+//	engram mcp                    → all 27 tools by default
+//	engram mcp --tools=agent      → 23 agent tools
+//	engram mcp --tools=core       → 6 everyday memory tools
+//	engram mcp --tools=admin      → 6 administrative tools
 //	engram mcp --tools=agent,admin → combine profiles
 //	engram mcp --tools=mem_save,mem_search → individual tool names
 package mcp
@@ -19,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -45,6 +47,9 @@ const (
 
 // MCPConfig holds configuration for the MCP server.
 type MCPConfig struct {
+	judgmentUnavailable bool
+	coreSessionGuidance bool
+
 	// Version is the binary version reported during the MCP handshake.
 	// An empty value defaults to "dev" for callers without build metadata.
 	Version string
@@ -76,15 +81,24 @@ var suggestTopicKey = store.SuggestTopicKey
 
 var capturePromptForSave = (*store.Store).CapturePromptForSave
 
+var listSaveProjectNames = (*store.Store).ListProjectNames
+
+var hasSaveProjectObservations = (*store.Store).HasObservationsForProject
+
 var loadMCPStats = func(s *store.Store) (*store.Stats, error) {
 	return s.Stats()
 }
 
-var loadContextStats = func(s *store.Store, project string) (*store.Stats, error) {
+var loadContextStats = func(s *store.Store, project string) (*store.Stats, int, error) {
 	if project == "" {
-		return s.Stats()
+		return s.ContextStats("", memContextMaxStatsProjects)
 	}
-	return s.StatsProject(project)
+	// Scoped lists are already narrow; retain their existing query path.
+	stats, err := s.StatsProject(project)
+	if err != nil {
+		return nil, 0, err
+	}
+	return stats, len(stats.Projects), nil
 }
 
 func truncationWarning(metadata store.TruncationMetadata) string {
@@ -235,15 +249,11 @@ func runtimeSessionDirectory(directory string) string {
 
 // ─── Tool Profiles ───────────────────────────────────────────────────────────
 //
-// "agent" — tools AI agents use during coding sessions:
-//   mem_save, mem_search, mem_context, mem_session_summary,
-//   mem_session_start, mem_session_end, mem_get_observation,
-//   mem_suggest_topic_key, mem_capture_passive, mem_save_prompt
-//
-// "admin" — tools for manual curation, TUI, and dashboards:
-//   mem_update, mem_delete, mem_stats, mem_timeline, mem_merge_projects
-//
-// "all" (default) — every tool registered.
+// ProfileCore keeps ordinary reads and writes available without administrative tools.
+var ProfileCore = map[string]bool{
+	"mem_search": true, "mem_get_observation": true, "mem_timeline": true,
+	"mem_context": true, "mem_save": true, "mem_update": true,
+}
 
 // ProfileAgent contains the tool names that AI agents need.
 // Sourced from actual skill files and memory protocol instructions
@@ -274,19 +284,20 @@ var ProfileAgent = map[string]bool{
 	"mem_unpin":             true, // local unpin for context priority
 }
 
-// ProfileAdmin contains tools for TUI, dashboards, and manual curation
-// that are NOT referenced in any agent skill or memory protocol.
+// ProfileAdmin supports dashboards and manual curation. Some operations
+// are also available in the agent or core profiles.
 var ProfileAdmin = map[string]bool{
 	"mem_judge_many":       true,
 	"mem_session_finalize": true,
 	"mem_delete":           true, // only in OpenCode's ENGRAM_TOOLS filter, not in any agent instructions
 	"mem_stats":            true, // only in OpenCode's ENGRAM_TOOLS filter, not in any agent instructions
-	"mem_timeline":         true, // only in OpenCode's ENGRAM_TOOLS filter, not in any agent instructions
+	"mem_timeline":         true, // shared with core for chronological context
 	"mem_merge_projects":   true, // destructive curation tool — not for agent use
 }
 
 // Profiles maps profile names to their tool sets.
 var Profiles = map[string]map[string]bool{
+	"core":  ProfileCore,
 	"agent": ProfileAgent,
 	"admin": ProfileAdmin,
 }
@@ -377,6 +388,9 @@ func buildServerInstructions(allowlist map[string]bool) string {
 	var b strings.Builder
 	b.WriteString("Engram provides persistent memory that survives across sessions and compactions.\n\n")
 
+	if maps.Equal(allowlist, ProfileCore) {
+		return b.String() + "Engram core: use mem_context for relevant recall, mem_search for a specific topic, mem_get_observation for full details and mem_timeline for neighboring events. Use mem_update with expected_project for an existing record. Use mem_save for new durable knowledge. Never invent a session ID. For significant handoffs, save a summary once with type session_summary, a title and content. Keep unresolved conflicts pending. Complete memory work before the final reply. If memory work fails or needs follow-up, still send the answer."
+	}
 	var activeCore []string
 	for _, ct := range coreTools {
 		if shouldRegister(ct.name, allowlist) {
@@ -479,6 +493,12 @@ func registerTools(srv *server.MCPServer, s *store.Store, cfg MCPConfig, allowli
 // the handlers are never exposed or invoked, and no write worker is started.
 func registerToolsWithQueue(srv *server.MCPServer, s *store.Store, cfg MCPConfig, allowlist map[string]bool, activity *SessionActivity, writeQueue *writeQueue) {
 	registerConsolidate(srv, s, allowlist, writeQueue)
+	cfg.coreSessionGuidance = maps.Equal(allowlist, ProfileCore)
+	cfg.judgmentUnavailable = !shouldRegister("mem_judge", allowlist)
+	sessionDescription := sessionIDPropertyDescription
+	if !shouldRegister("mem_session_start", allowlist) {
+		sessionDescription = "Optional session ID confirmed by the runtime. Never invent one. Omit by default."
+	}
 
 	// ─── mem_search (profile: agent, core — always in context) ─────────
 	if shouldRegister("mem_search", allowlist) {
@@ -505,6 +525,9 @@ func registerToolsWithQueue(srv *server.MCPServer, s *store.Store, cfg MCPConfig
 				),
 				mcp.WithString("scope",
 					mcp.Description("Filter by scope: project, personal, or global. Omit to apply no scope filter."),
+				),
+				mcp.WithString("org",
+					mcp.Description("Filter by org — a free-text grouping axis orthogonal to scope. Omit to apply no org filter."),
 				),
 				mcp.WithString("match_mode",
 					mcp.Description("Token matching: \"all\" (default — every token must match, FTS5 AND) or \"any\" (any token matches — broader recall for multi-token queries). Any other value returns an error."),
@@ -589,7 +612,7 @@ Examples:
 					mcp.Description("Category: decision, architecture, bugfix, pattern, config, discovery, learning (default: manual)"),
 				),
 				mcp.WithString("session_id",
-					mcp.Description(sessionIDPropertyDescription),
+					mcp.Description(sessionDescription),
 				),
 				mcp.WithString("scope",
 					mcp.Description("Scope for this observation: project (default), personal, or global"),
@@ -599,6 +622,9 @@ Examples:
 				),
 				mcp.WithString("project",
 					mcp.Description("Optional explicit project for this memory. Accepted only when backed by known context (existing project, matching session, repo config, or ambiguous-project recovery); invalid or unbacked names fail loudly."),
+				),
+				mcp.WithString("org",
+					mcp.Description("Optional org — a free-text grouping axis orthogonal to scope. Overrides the org inherited from .engram/config.json for the current directory, if any."),
 				),
 				mcp.WithString("project_choice_reason",
 					mcp.Description("Must be user_selected_after_ambiguous_project, and only after the user explicitly chose one of available_projects from an ambiguous_project error."),
@@ -1051,7 +1077,7 @@ Duplicates are automatically detected and skipped — safe to call multiple time
 	if shouldRegister("mem_merge_projects", allowlist) {
 		srv.AddTool(
 			mcp.NewTool("mem_merge_projects",
-				mcp.WithDescription("Merge explicitly named project variants into one canonical name, including names differing only by '-' versus '_' at matching positions (e.g. 'foo-bar' to 'foo_bar'). Unrelated names are rejected. DESTRUCTIVE — moves all records from source names to the canonical name."),
+				mcp.WithDescription("Merge explicitly named project variants into one canonical name, including ASCII-space, '-' and '_' separator variants (e.g. 'foo bar' to 'foo-bar'). Unrelated names are rejected. DESTRUCTIVE — moves all records from source names to the canonical name."),
 				mcp.WithDeferLoading(true),
 				mcp.WithTitleAnnotation("Merge Projects"),
 				mcp.WithReadOnlyHintAnnotation(false),
@@ -1102,6 +1128,9 @@ Duplicates are automatically detected and skipped — safe to call multiple time
 				mcp.WithDestructiveHintAnnotation(false),
 				mcp.WithIdempotentHintAnnotation(true),
 				mcp.WithOpenWorldHintAnnotation(false),
+				mcp.WithString("org",
+					mcp.Description("Filter by org — a free-text grouping axis orthogonal to scope. Omit to apply no org filter."),
+				),
 			),
 			handleListProjects(s),
 		)
@@ -1262,7 +1291,9 @@ ERROR: Returns IsError=true if IDs are unknown, relation is invalid, or cross-pr
 // a store-query failure is surfaced as a tool error.
 func handleListProjects(s *store.Store) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		projects, err := s.ListProjectsWithStats()
+		org, _ := req.GetArguments()["org"].(string)
+		org = strings.TrimSpace(org)
+		projects, err := s.ListProjectsWithStats(org)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("List projects failed: %v", err)), nil
 		}
@@ -1293,9 +1324,17 @@ func handleCurrentProject(s *store.Store, cfg MCPConfig) server.ToolHandlerFunc 
 		}
 		var res projectpkg.DetectionResult
 		if processRes, ok, err := processProjectResult(cfg.DefaultProject); ok {
+			// A process-level override (ENGRAM_PROJECT / mcp --project) only
+			// decides Project/Source/Path — it never reads .engram/config.json,
+			// so it can't know org. Carry the cwd-detected Org through so the
+			// override doesn't silently hide a repo's org label (#776).
+			// InspectProject, not DetectProject: this lookup only wants the
+			// org label and must not publish an implicit identity binding.
+			org := s.InspectProject(cwd).Org
 			if err != nil {
-				res = projectpkg.DetectionResult{Source: projectpkg.SourceProcessOverride, Error: err}
+				res = projectpkg.DetectionResult{Source: projectpkg.SourceProcessOverride, Error: err, Org: org}
 			} else {
+				processRes.Org = org
 				res = processRes
 			}
 		} else {
@@ -1308,6 +1347,9 @@ func handleCurrentProject(s *store.Store, cfg MCPConfig) server.ToolHandlerFunc 
 			"project_path":       res.Path,
 			"cwd":                cwd,
 			"available_projects": res.AvailableProjects,
+		}
+		if res.Org != "" {
+			envelope["org"] = res.Org
 		}
 		if res.Warning != "" {
 			envelope["warning"] = res.Warning
@@ -1327,6 +1369,8 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		typ, _ := req.GetArguments()["type"].(string)
 		projectOverride, _ := req.GetArguments()["project"].(string)
 		scope, _ := req.GetArguments()["scope"].(string)
+		org, _ := req.GetArguments()["org"].(string)
+		org = strings.TrimSpace(org)
 		matchMode, _ := req.GetArguments()["match_mode"].(string)
 		responseFormat, _ := req.GetArguments()["response_format"].(string)
 		allProjects := boolArg(req, "all_projects", false)
@@ -1372,10 +1416,11 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		sessionID := defaultSessionID(project)
 		activity.RecordToolCall(sessionID)
 
-		results, err := s.SearchPreviewsContext(ctx, query, store.SearchOptions{
+		results, relationsMap, err := agentops.SearchPreviews(ctx, s, query, store.SearchOptions{
 			Type:      typ,
 			Project:   searchProject,
 			Scope:     scope,
+			Org:       org,
 			Limit:     limit,
 			MatchMode: matchMode,
 		})
@@ -1386,12 +1431,6 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 		if len(results) == 0 {
 			// JW4: use respondWithProject even for empty results.
 			return respondWithProject(detRes, fmt.Sprintf("No memories found for: %q", query), nil), nil
-		}
-
-		// Batch-load optional annotations; cancellation must not become success.
-		relationsMap, relErr := s.SearchPreviewRelationsContext(ctx, results)
-		if relErr != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("Search error: %s. Try simpler keywords.", relErr)), nil
 		}
 
 		if compact {
@@ -1442,6 +1481,9 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 			}
 			if r.TopicKey != nil && *r.TopicKey != "" {
 				entry["topic_key"] = *r.TopicKey
+			}
+			if r.Org != nil {
+				entry["org"] = *r.Org
 			}
 			if r.ReviewAfter != nil {
 				entry["review_after"] = *r.ReviewAfter
@@ -1515,12 +1557,14 @@ func handleSearch(s *store.Store, cfg MCPConfig, activity *SessionActivity) serv
 
 func handlePin(s *store.Store, pinned bool) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		id := int64(intArg(req, "id", 0))
+		id, err := int64Arg(req, "id", 0)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		if id == 0 {
 			return mcp.NewToolResultError("id is required"), nil
 		}
 
-		var err error
 		if pinned {
 			err = s.PinObservation(id)
 		} else {
@@ -1576,6 +1620,10 @@ func prepareWriteProject(s *store.Store, cfg MCPConfig, activity *SessionActivit
 }
 
 func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server.ToolHandlerFunc {
+	return handleSaveWithSessionGuidance(s, cfg, activity, cfg.coreSessionGuidance)
+}
+
+func handleSaveWithSessionGuidance(s *store.Store, cfg MCPConfig, activity *SessionActivity, coreSessionGuidance bool) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		timing := beginSaveTiming()
 		if timing != nil {
@@ -1602,6 +1650,8 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 		sessionID, _ := req.GetArguments()["session_id"].(string)
 		scope, _ := req.GetArguments()["scope"].(string)
 		topicKey, _ := req.GetArguments()["topic_key"].(string)
+		org, _ := req.GetArguments()["org"].(string)
+		org = strings.TrimSpace(org)
 		projectChoice, _ := req.GetArguments()["project"].(string)
 		var capturePrompt *bool
 		if value, present := req.GetArguments()["capture_prompt"]; present {
@@ -1623,6 +1673,11 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 			var err error
 			sessionID, err = resolveFallbackSessionID(s, project, captureProjectEvidence(s, detRes, sessionID, projectChoice, cfg.DefaultProject))
 			if err != nil {
+				if coreSessionGuidance {
+					if guidance, ok := coreSessionRecoveryGuidance(err); ok {
+						return mcp.NewToolResultError(guidance), nil
+					}
+				}
 				return mcp.NewToolResultError("Failed to save: " + err.Error()), nil
 			}
 		}
@@ -1631,20 +1686,23 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 		// Check for similar existing projects (only when this project has no existing observations)
 		var similarWarning string
 		if project != "" {
-			existingNames, _ := s.ListProjectNames()
-			isNew := true
-			for _, e := range existingNames {
-				if e == project {
-					isNew = false
-					break
+			hasObservations, _ := hasSaveProjectObservations(s, project)
+			if !hasObservations {
+				existingNames, _ := listSaveProjectNames(s)
+				isNew := true
+				for _, e := range existingNames {
+					if e == project {
+						isNew = false
+						break
+					}
 				}
-			}
-			if isNew && len(existingNames) > 0 {
-				matches := projectpkg.FindSimilar(project, existingNames, 3)
-				if len(matches) > 0 {
-					bestMatch := matches[0].Name
-					obsCount, _ := s.CountObservationsForProject(bestMatch)
-					similarWarning = fmt.Sprintf("⚠️ Project %q has no memories. Similar project found: %q (%d memories). Consider using that name instead.", project, bestMatch, obsCount)
+				if isNew && len(existingNames) > 0 {
+					matches := projectpkg.FindSimilar(project, existingNames, 3)
+					if len(matches) > 0 {
+						bestMatch := matches[0].Name
+						obsCount, _ := s.CountObservationsForProject(bestMatch)
+						similarWarning = fmt.Sprintf("⚠️ Project %q has no memories. Similar project found: %q (%d memories). Consider using that name instead.", project, bestMatch, obsCount)
+					}
 				}
 			}
 		}
@@ -1652,13 +1710,34 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 		provenance := captureProjectEvidence(s, detRes, sessionID, projectChoice, cfg.DefaultProject)
 		_ = ensureImplicitSessionWithCWD(s, sessionID, project, provenance)
 
+		// org wins when given explicitly; otherwise inherit from the nearest
+		// .engram/config.json org field for cwd, independent of how the project
+		// name itself was resolved (#776).
+		if strings.TrimSpace(org) == "" {
+			if cwd, cwdErr := os.Getwd(); cwdErr == nil {
+				// InspectProject: the lookup only wants the org label and must
+				// not publish an implicit identity binding (#1596).
+				if cfgResult := s.InspectProject(cwd); cfgResult.Org != "" {
+					org = cfgResult.Org
+				}
+			}
+		}
+
 		truncation := s.ContentTruncation(content)
 
-		var saveStarted time.Time
-		if timing != nil {
-			saveStarted = time.Now()
+		review := store.CandidateOptions{BM25Floor: cfg.BM25Floor}
+		if cfg.Limit != nil {
+			review.Limit = *cfg.Limit
 		}
-		savedID, err := s.AddObservation(store.AddObservationParams{
+		opts := agentops.SaveOptions{CapturePrompt: capturePrompt, Capture: capturePromptForSave, Review: &review}
+		if activity != nil {
+			opts.CurrentPrompt, _ = activity.CurrentPrompt(sessionID, project)
+		}
+		if timing != nil {
+			opts.WriteDuration = &timing.save
+			review.Timings = &timing.candidates
+		}
+		saved, err := agentops.SaveObservation(s, store.AddObservationParams{
 			ProjectProvenance: provenance,
 			SessionID:         sessionID,
 			Type:              typ,
@@ -1667,29 +1746,18 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 			Project:           project,
 			Scope:             scope,
 			TopicKey:          topicKey,
-		})
+			Org:               org,
+		}, opts)
 		if timing != nil {
-			timing.save = time.Since(saveStarted)
 			timing.saved = err == nil
 		}
 		if err != nil {
 			return mcp.NewToolResultError("Failed to save: " + err.Error()), nil
 		}
-		savedObservation, savedObservationErr := s.GetObservation(savedID)
-
-		var currentPrompt string
-		if activity != nil {
-			currentPrompt, _ = activity.CurrentPrompt(sessionID, project)
+		if saved.PromptError != nil {
+			fmt.Fprintf(os.Stderr, "engram: auto prompt capture error (non-fatal): %v\n", saved.PromptError)
 		}
-		if promptErr := capturePromptForSave(s, capturePrompt, store.AddPromptParams{
-			ProjectProvenance: provenance,
-			SessionID:         sessionID,
-			Content:           currentPrompt,
-			Project:           project,
-		}); promptErr != nil {
-			fmt.Fprintf(os.Stderr, "engram: auto prompt capture error (non-fatal): %v\n", promptErr)
-		}
-
+		savedObservation := saved.Observation
 		if activity != nil {
 			activity.RecordSaveForProject(sessionID, project)
 		}
@@ -1699,7 +1767,7 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 			msg += fmt.Sprintf("\nSuggested topic_key: %s", suggestedTopicKey)
 		}
 		msg += truncationWarning(truncation)
-		if savedObservationErr == nil {
+		if savedObservation != nil {
 			msg += absolutePathWarning(savedObservation.Content)
 		}
 		if normWarning != "" {
@@ -1712,21 +1780,7 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 		// Post-transaction conflict candidate detection (REQ-001).
 		// Detection failure does not fail the committed save, but must remain visible.
 		extra := map[string]any{"truncation": truncation}
-		// Build CandidateOptions, forwarding any MCPConfig overrides.
-		// nil fields mean "use store defaults"; explicit pointer values override.
-		candOpts := store.CandidateOptions{
-			Project:              project,
-			Scope:                scope,
-			BM25Floor:            cfg.BM25Floor, // nil retains ordinary negative ranks.
-			RequireSaveRelevance: true,
-		}
-		if cfg.Limit != nil {
-			candOpts.Limit = *cfg.Limit
-		}
-		if timing != nil {
-			candOpts.Timings = &timing.candidates
-		}
-		candidates, candErr := s.FindCandidates(savedID, candOpts)
+		candidates, candErr := saved.Candidates, saved.CandidateError
 		if candErr != nil {
 			fmt.Fprintf(os.Stderr, "engram: FindCandidates error (non-fatal): %v\n", candErr)
 			extra["candidate_detection_status"] = "incomplete"
@@ -1735,9 +1789,9 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 
 		// Fetch the saved observation's sync_id for the envelope (REQ-001).
 		var savedSyncID string
-		if savedObservationErr == nil {
+		if savedObservation != nil {
 			savedSyncID = savedObservation.SyncID
-			extra["id"] = savedID
+			extra["id"] = saved.ID
 			extra["sync_id"] = savedSyncID
 			extra["state"] = savedObservation.State()
 			if savedObservation.ReviewAfter != nil {
@@ -1765,14 +1819,30 @@ func handleSave(s *store.Store, cfg MCPConfig, activity *SessionActivity) server
 			}
 			extra["candidates"] = candList
 
-			msg += fmt.Sprintf("\nCONFLICT REVIEW PENDING — %d candidate(s); use mem_judge to record verdicts.", len(candidates))
+			if cfg.judgmentUnavailable {
+				msg += fmt.Sprintf("\nCONFLICT REVIEW PENDING — %d candidate(s). Leave pending for review with the agent profile.", len(candidates))
+			} else {
+				msg += fmt.Sprintf("\nCONFLICT REVIEW PENDING — %d candidate(s); use mem_judge to record verdicts.", len(candidates))
+			}
 		} else if candErr == nil {
 			extra["judgment_required"] = false
 		}
 
 		// Update detRes to reflect normalized project for envelope accuracy
 		detRes.Project = project
+		addImplicitGitProjectAdvisory(s, &detRes)
 		return respondWithProject(detRes, msg, extra), nil
+	}
+}
+
+func coreSessionRecoveryGuidance(err error) (string, bool) {
+	switch {
+	case errors.Is(err, errAmbiguousRuntimeSessions):
+		return "Failed to save: multiple active runtime sessions match this project and directory. The save was refused. Select or reopen the intended conversation and refresh its session binding before saving again.", true
+	case errors.Is(err, errUnresolvableHostSessionBinding):
+		return "Failed to save: host session binding cannot resolve a live session. The save was refused. Restart or reconnect the host to refresh its binding before saving again.", true
+	default:
+		return "", false
 	}
 }
 
@@ -1801,7 +1871,10 @@ func handleUpdate(s *store.Store, _ MCPConfig) server.ToolHandlerFunc {
 		if _, err := store.ValidateExpectedProject(expected); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		id := int64(intArg(req, "id", 0))
+		id, err := int64Arg(req, "id", 0)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		if id == 0 {
 			return mcp.NewToolResultError("id is required"), nil
 		}
@@ -1829,17 +1902,16 @@ func handleUpdate(s *store.Store, _ MCPConfig) server.ToolHandlerFunc {
 			update.TopicKey = &v
 		}
 
-		if update.Title == nil && update.Content == nil && update.Find == nil && update.Replace == nil && update.Type == nil && update.Project == nil && update.Scope == nil && update.TopicKey == nil {
-			return mcp.NewToolResultError("provide at least one field to update"), nil
-		}
-
 		var truncation *store.TruncationMetadata
 		if update.Content != nil {
 			metadata := s.ContentTruncation(*update.Content)
 			truncation = &metadata
 		}
 
-		obs, err := s.UpdateObservationForProject(id, expected, update)
+		obs, err := agentops.UpdateObservation(s, id, expected, update)
+		if errors.Is(err, agentops.ErrEmptyUpdate) {
+			return mcp.NewToolResultError("provide at least one field to update"), nil
+		}
 		if err != nil {
 			return mcp.NewToolResultError("Failed to update memory: " + err.Error()), nil
 		}
@@ -1923,9 +1995,15 @@ func handleReview(s *store.Store, cfg MCPConfig, activities ...*SessionActivity)
 			return respondWithProject(detRes, b.String(), map[string]any{"observations": structured}), nil
 
 		case "mark_reviewed":
-			id := int64(intArg(req, "observation_id", 0))
+			id, err := int64Arg(req, "observation_id", 0)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
 			if id == 0 {
-				id = int64(intArg(req, "id", 0))
+				id, err = int64Arg(req, "id", 0)
+				if err != nil {
+					return mcp.NewToolResultError(err.Error()), nil
+				}
 			}
 			if id == 0 {
 				return mcp.NewToolResultError("observation_id is required for mark_reviewed"), nil
@@ -1968,7 +2046,10 @@ func handleDelete(s *store.Store) server.ToolHandlerFunc {
 		if _, err := store.ValidateExpectedProject(expected); err != nil {
 			return mcp.NewToolResultError(err.Error()), nil
 		}
-		id := int64(intArg(req, "id", 0))
+		id, err := int64Arg(req, "id", 0)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		if id == 0 {
 			return mcp.NewToolResultError("id is required"), nil
 		}
@@ -2066,6 +2147,7 @@ func handleSavePrompt(s *store.Store, cfg MCPConfig, activity *SessionActivity) 
 
 		detRes.Project = project
 		msg := fmt.Sprintf("Prompt saved: %q", truncate(content, 80)) + truncationWarning(truncation)
+		addImplicitGitProjectAdvisory(s, &detRes)
 		return respondWithProject(detRes, msg, map[string]any{"truncation": truncation}), nil
 	}
 }
@@ -2087,7 +2169,7 @@ const (
 
 	// memContextMaxBytesCeiling mirrors the HTTP server's contextMaxBytes
 	// ceiling for GET /context, keeping both transports' budgets aligned.
-	memContextMaxBytesCeiling = 64 * 1024
+	memContextMaxBytesCeiling = agentops.MaxContextBytes
 )
 
 // memContextMaxBytes resolves the optional max_bytes tool argument (MCP
@@ -2125,14 +2207,14 @@ const memContextMaxStatsProjects = 8
 // formatContextProjects renders the projects list for the mem_context stats
 // suffix: "none", the full join, or the first memContextMaxStatsProjects
 // names plus a "+N more" overflow marker.
-func formatContextProjects(names []string) string {
+func formatContextProjects(names []string, total int) string {
 	if len(names) == 0 {
 		return "none"
 	}
-	if len(names) <= memContextMaxStatsProjects {
+	if total <= memContextMaxStatsProjects {
 		return strings.Join(names, ", ")
 	}
-	return fmt.Sprintf("%s, +%d more", strings.Join(names[:memContextMaxStatsProjects], ", "), len(names)-memContextMaxStatsProjects)
+	return fmt.Sprintf("%s, +%d more", strings.Join(names[:memContextMaxStatsProjects], ", "), total-memContextMaxStatsProjects)
 }
 
 // clampMemContextResult caps the complete mem_context tool result — context
@@ -2165,9 +2247,7 @@ func truncateMemContextUTF8(s string, maxBytes int) string {
 	return s[:maxBytes]
 }
 
-var contextHistoryFormatter = func(s *store.Store, project, scope string, opts store.ContextOptions) (string, error) {
-	return s.FormatContextWithOptions(project, scope, opts)
-}
+var contextHistoryFormatter = agentops.FormatContext
 
 func handleContext(s *store.Store, cfg MCPConfig, activity *SessionActivity) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -2202,24 +2282,24 @@ func handleContext(s *store.Store, cfg MCPConfig, activity *SessionActivity) ser
 		maxBytes := memContextMaxBytes(req.GetArguments()["max_bytes"])
 
 		// #1039 (CodeRabbit major on PR #1074): the budget applies to the
-		// COMPLETE result. The stats suffix joins every project name in the
-		// store (unbounded) and the nudge is appended after the context block,
+		// COMPLETE result. The stats suffix lists bounded project names with
+		// an exact overflow count and the nudge is appended after the context block,
 		// so the suffix is rendered FIRST and its bytes are reserved from the
 		// context budget; a final clamp backstops the pathological case where
 		// the suffix alone meets or exceeds the budget.
-		stats, err := loadContextStats(s, contextProject)
+		stats, totalProjects, err := loadContextStats(s, contextProject)
 		if err != nil {
 			return mcp.NewToolResultError("Failed to get context stats: " + err.Error()), nil
 		}
 		suffix := fmt.Sprintf("\n---\nMemory stats: %d sessions, %d observations across projects: %s",
-			stats.TotalSessions, stats.TotalObservations, formatContextProjects(stats.Projects))
+			stats.TotalSessions, stats.TotalObservations, formatContextProjects(stats.Projects, totalProjects))
 		suffix += activity.NudgeIfNeededForProject(sessionID, project)
 
 		contextBudget := maxBytes - len(suffix)
 		if contextBudget < 1 {
 			contextBudget = 1
 		}
-		contextResult, err := contextHistoryFormatter(s, contextProject, scope, store.ContextOptions{
+		contextResult, err := contextHistoryFormatter(ctx, s, contextProject, scope, store.ContextOptions{
 			MaxBytes:     contextBudget,
 			Pinned:       memContextMaxPinned,
 			Compact:      compact,
@@ -2327,7 +2407,10 @@ func handleTimeline(s *store.Store, cfg MCPConfig, activities ...*SessionActivit
 		activity = activities[0]
 	}
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		observationID := int64(intArg(req, "observation_id", 0))
+		observationID, err := int64Arg(req, "observation_id", 0)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		if observationID == 0 {
 			return mcp.NewToolResultError("observation_id is required"), nil
 		}
@@ -2340,15 +2423,7 @@ func handleTimeline(s *store.Store, cfg MCPConfig, activities ...*SessionActivit
 		if err != nil {
 			return readProjectErrorResult(activity, detRes, err), nil
 		}
-		focus, err := s.GetObservation(observationID)
-		if err != nil {
-			return mcp.NewToolResultError("Timeline error: observation not found"), nil
-		}
-		if focus.Project == nil || !strings.EqualFold(strings.TrimSpace(*focus.Project), detRes.Project) {
-			return mcp.NewToolResultError("Timeline error: observation not found in resolved project"), nil
-		}
-
-		result, err := s.Timeline(observationID, before, after)
+		result, err := s.TimelineForProject(observationID, &detRes.Project, before, after)
 		if err != nil {
 			return mcp.NewToolResultError(fmt.Sprintf("Timeline error: %s", err)), nil
 		}
@@ -2395,7 +2470,10 @@ func handleTimeline(s *store.Store, cfg MCPConfig, activities ...*SessionActivit
 func handleGetObservation(s *store.Store, cfg MCPConfig, activities ...*SessionActivity) server.ToolHandlerFunc {
 	activity := recoveryActivity(activities)
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		id := int64(intArg(req, "id", 0))
+		id, err := int64Arg(req, "id", 0)
+		if err != nil {
+			return mcp.NewToolResultError(err.Error()), nil
+		}
 		if id == 0 {
 			return mcp.NewToolResultError("id is required"), nil
 		}
@@ -2447,20 +2525,19 @@ func handleGetObservation(s *store.Store, cfg MCPConfig, activities ...*SessionA
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
-			page, err := s.GetObservationVersionPage(id, store.DefaultObservationVersionPageSize, cursor)
+			page, err := agentops.ReadHistory(s, id, cursor)
 			if err != nil {
 				return mcp.NewToolResultError(fmt.Sprintf("Failed to read observation history: %v", err)), nil
 			}
-			versions := page.Versions
-			extra["version_count"] = page.Total
-			history := make([]map[string]any, 0, len(versions))
+			versions := page.History
+			extra["version_count"] = page.VersionCount
 			if len(versions) > 0 {
 				var b strings.Builder
-				if page.HasMore {
+				if page.HistoryTruncated {
 					b.WriteString("\n\nHistory (")
 					b.WriteString(strconv.Itoa(len(versions)))
 					b.WriteString(" of ")
-					b.WriteString(strconv.Itoa(page.Total))
+					b.WriteString(strconv.Itoa(page.VersionCount))
 					b.WriteString(" previous versions — older versions omitted):")
 				} else {
 					b.WriteString("\n\nHistory (")
@@ -2478,24 +2555,14 @@ func handleGetObservation(s *store.Store, cfg MCPConfig, activities ...*SessionA
 						v.Title,
 						v.Content,
 					)
-					history = append(history, map[string]any{
-						"version":    v.Version,
-						"title":      v.Title,
-						"content":    v.Content,
-						"created_at": v.CreatedAt,
-					})
 				}
 				result += b.String()
 			}
-			extra["history"] = history
-			if page.HasMore {
-				// versions is ascending (oldest first): the oldest shown version
-				// is the first entry, and the next page continues strictly before
-				// it via the same value the store exposes as NextCursor.
-				oldest := versions[0].Version
+			extra["history"] = versions
+			if page.HistoryTruncated {
 				extra["history_truncated"] = true
-				extra["history_from_version"] = oldest
-				extra["history_cursor"] = page.NextCursor
+				extra["history_from_version"] = page.HistoryFromVersion
+				extra["history_cursor"] = page.HistoryCursor
 			}
 		}
 
@@ -2536,6 +2603,18 @@ func handleSessionSummary(s *store.Store, cfg MCPConfig, activity *SessionActivi
 		// Preserve evidence atomically when the implicit session is first created.
 		_ = ensureImplicitSessionWithCWD(s, sessionID, project, captureProjectEvidence(s, detRes, sessionID, projectChoice, cfg.DefaultProject))
 
+		// org inherits from the nearest .engram/config.json org field for cwd,
+		// the same as handleSave (#776) — mem_session_summary has no explicit
+		// org argument, so config inheritance is the only source.
+		var org string
+		if cwd, cwdErr := os.Getwd(); cwdErr == nil {
+			// InspectProject: the lookup only wants the org label and must
+			// not publish an implicit identity binding (#1596).
+			if cfgResult := s.InspectProject(cwd); cfgResult.Org != "" {
+				org = cfgResult.Org
+			}
+		}
+
 		savedID, err := s.AddObservation(store.AddObservationParams{
 			ProjectProvenance: captureProjectEvidence(s, detRes, sessionID, projectChoice, cfg.DefaultProject),
 			SessionID:         sessionID,
@@ -2543,6 +2622,7 @@ func handleSessionSummary(s *store.Store, cfg MCPConfig, activity *SessionActivi
 			Title:             fmt.Sprintf("Session summary: %s", project),
 			Content:           content,
 			Project:           project,
+			Org:               org,
 		})
 		if err != nil {
 			return mcp.NewToolResultError("Failed to save session summary: " + err.Error()), nil
@@ -2563,6 +2643,7 @@ func handleSessionSummary(s *store.Store, cfg MCPConfig, activity *SessionActivi
 				extra["review_after"] = *obs.ReviewAfter
 			}
 		}
+		addImplicitGitProjectAdvisory(s, &detRes)
 		return respondWithProject(detRes, msg, extra), nil
 	}
 }
@@ -2583,6 +2664,11 @@ func handleSessionStart(s *store.Store, cfg MCPConfig, activity *SessionActivity
 		activity.RecordToolCall(defaultSessionID(project))
 		resolvedDirectory = runtimeSessionDirectory(resolvedDirectory)
 
+		var newImplicitSession bool
+		if detRes.HasImplicitGitProject() {
+			_, err := s.GetSession(id)
+			newImplicitSession = errors.Is(err, sql.ErrNoRows)
+		}
 		if _, err := s.RegisterSessionWithProjectProvenance(id, project, resolvedDirectory, store.SessionOwnershipShared, false, false, captureProjectEvidence(s, detRes, id, "", cfg.DefaultProject), nil); err != nil {
 			if errors.Is(err, store.ErrSessionAlreadyEnded) {
 				result := errorWithMeta(
@@ -2597,6 +2683,9 @@ func handleSessionStart(s *store.Store, cfg MCPConfig, activity *SessionActivity
 		}
 
 		detRes.Project = project
+		if newImplicitSession {
+			addImplicitGitProjectAdvisory(s, &detRes)
+		}
 		return respondWithProject(detRes, fmt.Sprintf("Session %q started for project %q", id, project), nil), nil
 	}
 }
@@ -2688,6 +2777,9 @@ func handleCapturePassive(s *store.Store, cfg MCPConfig, activity *SessionActivi
 		}
 
 		detRes.Project = project
+		if result.Saved > 0 {
+			addImplicitGitProjectAdvisory(s, &detRes)
+		}
 		return respondWithProject(detRes, fmt.Sprintf(
 			"Passive capture complete: extracted=%d saved=%d duplicates=%d",
 			result.Extracted, result.Saved, result.Duplicates,
@@ -2793,16 +2885,26 @@ func handleJudge(s *store.Store, activity *SessionActivity) server.ToolHandlerFu
 func handleCompare(s *store.Store, _ *SessionActivity) server.ToolHandlerFunc {
 	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		// --- required numeric IDs ---
-		rawA, okA := req.GetArguments()["memory_id_a"].(float64)
-		rawB, okB := req.GetArguments()["memory_id_b"].(float64)
-		if !okA {
+		if _, ok := req.GetArguments()["memory_id_a"]; !ok {
 			return mcp.NewToolResultError("memory_id_a is required (integer observation id)"), nil
 		}
-		if !okB {
+		if _, ok := req.GetArguments()["memory_id_b"]; !ok {
 			return mcp.NewToolResultError("memory_id_b is required (integer observation id)"), nil
 		}
-		idA := int64(rawA)
-		idB := int64(rawB)
+		idA, errA := int64Arg(req, "memory_id_a", 0)
+		if errA != nil {
+			return mcp.NewToolResultError(errA.Error()), nil
+		}
+		if idA == 0 {
+			return mcp.NewToolResultError("memory_id_a is required (integer observation id)"), nil
+		}
+		idB, errB := int64Arg(req, "memory_id_b", 0)
+		if errB != nil {
+			return mcp.NewToolResultError(errB.Error()), nil
+		}
+		if idB == 0 {
+			return mcp.NewToolResultError("memory_id_b is required (integer observation id)"), nil
+		}
 
 		// --- required string fields ---
 		relation, _ := req.GetArguments()["relation"].(string)
@@ -3095,12 +3197,8 @@ func resolveWriteProjectWithChoiceAtDirectory(s *store.Store, projectChoice, rea
 			AvailableProjects: res.AvailableProjects,
 		}
 	}
-	if normalized, colliding := normalizedProjectCollisions(res.AvailableProjects, choice); len(colliding) > 1 {
-		return res, &normalizedProjectCollisionError{
-			Name:              choice,
-			Normalized:        normalized,
-			CollidingProjects: colliding,
-		}
+	if err := ambiguousProjectChoiceCollision(res, choice); err != nil {
+		return res, err
 	}
 	provided, valid := false, false
 	if validateToken != nil {
@@ -3211,12 +3309,8 @@ func resolveSaveWriteProjectForSession(s *store.Store, projectChoice string, exp
 				return cwdRes, cwdErr
 			}
 			if errors.Is(cwdErr, projectpkg.ErrAmbiguousProject) {
-				if normalized, colliding := normalizedProjectCollisions(cwdRes.AvailableProjects, trimmedProjectChoice); len(colliding) > 1 {
-					return cwdRes, &normalizedProjectCollisionError{
-						Name:              trimmedProjectChoice,
-						Normalized:        normalized,
-						CollidingProjects: colliding,
-					}
+				if err := ambiguousProjectChoiceCollision(cwdRes, trimmedProjectChoice); err != nil {
+					return cwdRes, err
 				}
 			} else {
 				return cwdRes, cwdErr
@@ -3438,14 +3532,37 @@ func containsProjectChoice(available []string, choice string) bool {
 	return false
 }
 
+func ambiguousProjectChoiceCollision(res projectpkg.DetectionResult, choice string) error {
+	normalized, colliding := normalizedProjectCollisions(res.AvailableProjects, choice)
+	if normalized == "" {
+		return nil
+	}
+	if len(colliding) < 2 {
+		var err error
+		colliding, err = projectpkg.AmbiguousGitChildProjectCollisions(res.Path, normalized)
+		if err != nil {
+			return fmt.Errorf("%w: could not verify colliding Git checkout names", projectpkg.ErrAmbiguousProject)
+		}
+	}
+	if len(colliding) > 1 {
+		return &normalizedProjectCollisionError{
+			Name:              choice,
+			Normalized:        normalized,
+			CollidingProjects: colliding,
+		}
+	}
+	return nil
+}
+
 func normalizedProjectCollisions(candidates []string, choice string) (string, []string) {
 	normalized, _ := store.NormalizeProject(strings.TrimSpace(choice))
 	if normalized == "" {
 		return "", nil
 	}
 
+	// The detector reports one choice per repository. Identical display
+	// choices can name different checkouts and still collide in storage.
 	colliding := make([]string, 0, 2)
-	seen := make(map[string]struct{})
 	for _, candidate := range candidates {
 		trimmed := strings.TrimSpace(candidate)
 		if trimmed == "" {
@@ -3455,10 +3572,6 @@ func normalizedProjectCollisions(candidates []string, choice string) (string, []
 		if candidateNormalized != normalized {
 			continue
 		}
-		if _, ok := seen[trimmed]; ok {
-			continue
-		}
-		seen[trimmed] = struct{}{}
 		colliding = append(colliding, trimmed)
 	}
 	if len(colliding) < 2 {
@@ -3479,7 +3592,7 @@ func resolveAmbiguousChoicePath(ambiguousParent, choice string) string {
 	}
 	matchedPath := ""
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !projectpkg.IsProjectChildDirectory(entry) {
 			continue
 		}
 		// Match the same name shape used by project.DetectProjectFull for
@@ -3570,6 +3683,19 @@ func firstProjectValue(explicit, defaultProject string) string {
 	return ""
 }
 
+// addImplicitGitProjectAdvisory preserves other resolver warnings and runs only
+// after a capture or new session succeeds, so a failure cannot consume it.
+func addImplicitGitProjectAdvisory(s *store.Store, res *projectpkg.DetectionResult) {
+	advisory := res.ImplicitGitProjectCollisionWarning(s.DataDir())
+	if advisory == "" {
+		return
+	}
+	if res.Warning != "" {
+		res.Warning += "\n"
+	}
+	res.Warning += advisory
+}
+
 // respondWithProject wraps a tool result by prepending the project envelope
 // fields (project, project_source, project_path) to the text output.
 // extra is an optional map of additional fields to include.
@@ -3593,7 +3719,10 @@ func respondWithProject(res projectpkg.DetectionResult, text string, extra map[s
 // writeProjectErrorResult formats and returns a structured error result when project
 // resolution fails. It handles ambiguous project errors and invalid configs.
 func writeProjectErrorResult(activity *SessionActivity, sessionID string, res projectpkg.DetectionResult, err error) *mcp.CallToolResult {
-	code := "ambiguous_project"
+	code := "project_resolution_failed"
+	if errors.Is(err, projectpkg.ErrAmbiguousProject) {
+		code = "ambiguous_project"
+	}
 	if errors.Is(err, projectpkg.ErrExplicitProjectRequired) {
 		return errorWithMeta("explicit_project_required", err.Error(), nil)
 	}
@@ -3773,7 +3902,7 @@ func errorWithMeta(code, msg string, availableProjects []string) *mcp.CallToolRe
 	case "explicit_project_required":
 		envelope["hint"] = "Set ENGRAM_PROJECT or .engram/config.json project_name, or supply a supported explicit project; do not guess a folder name."
 	case "ambiguous_project":
-		envelope["hint"] = "Ask the user to choose one of available_projects, then retry the same write tool (mem_save, mem_save_prompt, or mem_session_summary) with project and project_choice_reason=user_selected_after_ambiguous_project; alternatively cd into the target repo or add repo .engram/config.json."
+		envelope["hint"] = "Ask the user to choose one of available_projects, then retry the same write tool with project and project_choice_reason=user_selected_after_ambiguous_project; alternatively cd into the target repo or add repo .engram/config.json."
 	case "database_generation_changed":
 		envelope["hint"] = "Restart Engram and retry."
 	case "invalid_project_choice":
@@ -3793,7 +3922,7 @@ func errorWithMeta(code, msg string, availableProjects []string) *mcp.CallToolRe
 	case "unknown_session":
 		envelope["hint"] = "Start the session first, omit session_id, or retry with an existing session_id."
 	case "session_already_ended":
-		envelope["hint"] = "Choose a new session ID and retry mem_session_start; ended sessions cannot be reopened."
+		envelope["hint"] = "Resume through the host or start with a new session ID. Ended sessions cannot be reopened."
 	case "session_project_mismatch":
 		envelope["hint"] = "Use a project that matches the existing session, or omit session_id and write to a different project."
 	case "session_project_ownership_ambiguous":
@@ -3830,6 +3959,24 @@ func defaultSessionID(project string) string {
 // a variable so tests can simulate the host.
 var hostParentPID = os.Getppid
 
+var (
+	errAmbiguousRuntimeSessions       = errors.New("ambiguous runtime sessions")
+	errUnresolvableHostSessionBinding = errors.New("unresolvable host session binding")
+)
+
+type sessionResolutionError struct {
+	cause   error
+	message string
+}
+
+func (e *sessionResolutionError) Error() string { return e.message }
+
+func (e *sessionResolutionError) Is(target error) bool { return target == e.cause }
+
+func newSessionResolutionError(cause error, message string) error {
+	return &sessionResolutionError{cause: cause, message: message}
+}
+
 // resolveHostBoundSession resolves an omitted session_id through the host
 // process that launched this MCP server (#1693). The host's hooks publish which
 // session the host currently serves; reading that through our own parent keeps
@@ -3845,7 +3992,7 @@ func resolveHostBoundSession(s *store.Store, project string) (string, error) {
 	if !ok {
 		return "", nil
 	}
-	bindingError := fmt.Errorf("host session binding cannot resolve a live session for the requested project; provide session_id explicitly or restart the host session to refresh its binding")
+	bindingError := newSessionResolutionError(errUnresolvableHostSessionBinding, "host session binding cannot resolve a live session for the requested project; provide session_id explicitly or restart the host session to refresh its binding")
 	bound, err := s.GetSession(root)
 	if err != nil {
 		return "", bindingError
@@ -3885,7 +4032,7 @@ func resolveFallbackSessionIDAtDirectory(s *store.Store, project, directory stri
 			case 1:
 				return ids[0], nil
 			default:
-				return "", fmt.Errorf("multiple active runtime sessions match the current project and directory; provide session_id, end other active matching sessions, or save independently with engram save. The resolved project is %q; pass that exact name as the --project value and never invent another. This writes to an independent project manual-save session and does not bind it to this MCP session", project)
+				return "", newSessionResolutionError(errAmbiguousRuntimeSessions, fmt.Sprintf("multiple active runtime sessions match the current project and directory; provide session_id, end other active matching sessions, or save independently with engram save. The resolved project is %q; pass that exact name as the --project value and never invent another. This writes to an independent project manual-save session and does not bind it to this MCP session", project))
 			}
 		}
 	}
@@ -3912,9 +4059,22 @@ func historyCursorArg(req mcp.CallToolRequest) (int64, error) {
 	if !ok {
 		return 0, nil
 	}
+	return agentops.HistoryCursor(raw)
+}
+
+// int64Arg reads a numeric observation ID (or relation ID) argument,
+// rejecting fractional, NaN and out-of-range values instead of silently
+// truncating them: int(2.9) would otherwise address observation #2, so a
+// malformed id could update or delete a different memory than the caller
+// named. It mirrors historyCursorArg's contract.
+func int64Arg(req mcp.CallToolRequest, key string, defaultVal int64) (int64, error) {
+	raw, ok := req.GetArguments()[key]
+	if !ok || raw == nil {
+		return defaultVal, nil
+	}
 	f, ok := raw.(float64)
-	if !ok || f < 0 || math.Trunc(f) != f || f >= 0x1p63 {
-		return 0, fmt.Errorf("history_cursor must be a non-negative integer")
+	if !ok || math.Trunc(f) != f || f >= 0x1p63 || f < -0x1p63 {
+		return 0, fmt.Errorf("%s must be an integer", key)
 	}
 	return int64(f), nil
 }
