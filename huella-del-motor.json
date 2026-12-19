@@ -1,5 +1,5 @@
 {
-  "version": "0.12.0",
+  "version": "0.13.0",
   "archivo": "memoriam.exe",
   "sha256": "5d068ab404559c1795f3f6d06c6eff978fabf2ce14468c6cc0c7a53fa3ace5db",
   "go": "1.26.12"

@@ -14,7 +14,7 @@
 <a href="https://github.com/NicolasZapataCastilla/memoriam/releases"><strong>Descargas</strong></a>
 </p>
 
-<p>Versión 0.12.0 &bull; Windows &bull; licencia MIT</p>
+<p>Versión 0.13.0 &bull; Windows &bull; licencia MIT</p>
 
 </div>
 

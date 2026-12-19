@@ -1,6 +1,6 @@
 {
   "name": "memoriam-pi",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Memoriam para Pi: conector con el motor memoriam.exe y capa de una memoria por proyecto.",
   "type": "module",
   "license": "MIT",

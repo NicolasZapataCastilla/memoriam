@@ -6,8 +6,15 @@ Qué trae cada versión de Memoriam, de la más nueva a la más antigua. Cada ve
 
 * Tres números, `X.Y.Z` ([versionado semántico](https://semver.org/lang/es/)): el del medio sube cuando se cierra una pieza nueva, el último cuando solo se arregla algo, y el primero cuando un cambio obliga a hacer algo para seguir usándolo. Mientras se construye, el primer número es 0.
 * La versión del motor de Engram en que se basa se anota aparte: hoy es la 3.8.0.
-* Cada versión publicada lleva su etiqueta en Git (`v0.12.0`) y su número en `pi/package.json`.
+* Cada versión publicada lleva su etiqueta en Git (`v0.13.0`) y su número en `pi/package.json`.
 * Un cambio que obliga a hacer algo para seguir usando Memoriam se marca como **⚠ obliga** y dice qué hacer.
+
+## 0.13.0
+
+* **Motor en Engram 3.8.0:** guarda y busca igual, arranca más liviano, libera la base cuando se abandona una búsqueda y trae arreglos para Windows. Conserva los tres cambios propios: el nombre, nunca consultar versiones nuevas y el borrado sin rastro. Las memorias que ya existen se abren sin cambios.
+* **El motor queda fijo en esa versión:** solo se cambia por algo sumamente importante, con los pasos de la [instalación](docs/INSTALACION.md#el-motor-queda-fijo).
+* **Compilar pide Go 1.26.12.**
+* **Programa nuevo:** `memoriam.exe` con su huella nueva en `huella-del-motor.json`.
 
 ## 0.12.0
 
