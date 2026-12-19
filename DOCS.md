@@ -129,7 +129,7 @@ El conector busca el motor en este orden: `MEMORIAM_BIN`, `ENGRAM_BIN` (solo en 
 
 ## Motor
 
-* `memoriam version`: dice `memoriam 3.6.2 (basado en Engram 3.6.2)`.
+* `memoriam version`: dice `memoriam 3.8.0 (basado en Engram 3.8.0)`.
 * `memoriam test --quick`: autoprueba de guardado, búsqueda, escrituras a la vez y rendimiento (con `ENGRAM_DATA_DIR` en una carpeta aparte para no tocar la memoria real).
 * `memoriam serve --session-owned`: el servidor que arranca cada pestaña (cada conversación abierta).
 * `memoriam projects list` y `memoriam delete project <nombre> --hard`: ver y borrar proyectos de memoria.
@@ -170,7 +170,7 @@ El código de terceros conserva su licencia MIT junto a él: [motor/LICENSE](mot
 
 ### Para compilar
 
-* Go 1.26.11 portátil, dentro de `herramientas/go` (el módulo del motor pide Go 1.26.10 o más nuevo).
+* Go 1.26.12 portátil, dentro de `herramientas/go` (el módulo del motor pide Go 1.26.12 o más nuevo).
 * Las dependencias del motor (`motor/go.mod`), que Go baja la primera vez; entre ellas `modernc.org/sqlite` (SQLite en Go puro, sin CGO).
 
 ### Para funcionar

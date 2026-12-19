@@ -1,6 +1,6 @@
 {
   "version": "0.12.0",
   "archivo": "memoriam.exe",
-  "sha256": "fa09a6ed874bd1a05030c8aa764ddf7e2a288099d91a9074a2ba9e05012e60e9",
-  "go": "1.26.11"
+  "sha256": "5d068ab404559c1795f3f6d06c6eff978fabf2ce14468c6cc0c7a53fa3ace5db",
+  "go": "1.26.12"
 }

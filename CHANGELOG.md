@@ -5,7 +5,7 @@ Qué trae cada versión de Memoriam, de la más nueva a la más antigua. Cada ve
 ## Cómo se numeran
 
 * Tres números, `X.Y.Z` ([versionado semántico](https://semver.org/lang/es/)): el del medio sube cuando se cierra una pieza nueva, el último cuando solo se arregla algo, y el primero cuando un cambio obliga a hacer algo para seguir usándolo. Mientras se construye, el primer número es 0.
-* La versión del motor de Engram en que se basa se anota aparte: hoy es la 3.6.2.
+* La versión del motor de Engram en que se basa se anota aparte: hoy es la 3.8.0.
 * Cada versión publicada lleva su etiqueta en Git (`v0.12.0`) y su número en `pi/package.json`.
 * Un cambio que obliga a hacer algo para seguir usando Memoriam se marca como **⚠ obliga** y dice qué hacer.
 

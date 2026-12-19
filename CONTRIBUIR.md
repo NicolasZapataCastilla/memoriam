@@ -33,7 +33,7 @@ Los documentos muestran solo lo vigente: qué es, qué usa, cómo se usa y con q
 
 * **Nada de claves ni datos de proyectos en el repositorio** (ver [SEGURIDAD.md](SEGURIDAD.md)).
 * **El código no lleva comentarios.** Lo que hace falta explicar va a su documento.
-* **El motor se toca lo mínimo** y sus cambios se fijan al compilar, para que los arreglos de Engram entren sin choques ([arquitectura](docs/ARQUITECTURA.md#cambios-propios-del-motor)).
+* **El motor queda fijo en Engram 3.8.0** y se toca lo mínimo: tres cambios propios, dos de ellos fijados al compilar ([arquitectura](docs/ARQUITECTURA.md#cambios-propios-del-motor)). Solo se cambia de versión por algo sumamente importante, con los pasos de la [instalación](docs/INSTALACION.md#el-motor-queda-fijo).
 * **Los nombres de Engram se quedan donde tocan datos** (`ENGRAM_*`, `~/.engram`, `engram.db`, `mem_*`): cambiarlos rompería las memorias que ya existen.
 * **Versiones fijas:** nada se actualiza solo (Go, el motor, Pi). Actualizar es una decisión que se prueba antes.
 * **Código revisado:** el conector pasa por los tipos (`tsconfig.json`) y el lint (`biome.json`); el motor, por `gofmt` y `go vet`. Si una regla del lint no aplica a un archivo, va en `overrides` de `biome.json`, no en un comentario.

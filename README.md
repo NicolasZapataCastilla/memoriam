@@ -92,6 +92,6 @@ Si eres un agente que trabaja en este repositorio, lee primero [AGENTS.md](AGENT
 
 Memoriam se publica con licencia [MIT](LICENSE).
 
-Su motor parte de [Engram](https://github.com/Gentleman-Programming/engram) 3.6.2, con licencia MIT. Esa licencia sigue junto a su código: [motor/LICENSE](motor/LICENSE) para el motor y [pi/LICENSE-engram](pi/LICENSE-engram) para el conector con Pi.
+Su motor parte de [Engram](https://github.com/Gentleman-Programming/engram) 3.8.0, con licencia MIT. Esa licencia sigue junto a su código: [motor/LICENSE](motor/LICENSE) para el motor y [pi/LICENSE-engram](pi/LICENSE-engram) para el conector con Pi.
 
 <div align="right"><a href="#arriba">Volver arriba</a></div>

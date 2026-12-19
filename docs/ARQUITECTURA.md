@@ -15,7 +15,7 @@
 
 Memoriam son dos programas que trabajan juntos:
 
-* **El motor** (`motor/`, en Go, compilado como `dist/memoriam.exe`). Guarda y busca las memorias en una base SQLite, lleva las sesiones y sirve todo por HTTP. Es el motor de Engram 3.6.2, con tres cambios propios.
+* **El motor** (`motor/`, en Go, compilado como `dist/memoriam.exe`). Guarda y busca las memorias en una base SQLite, lleva las sesiones y sirve todo por HTTP. Es el motor de Engram 3.8.0, con tres cambios propios.
 * **El conector con Pi** (`pi/`, en TypeScript). Es un paquete de Pi que arranca el motor, le da al agente sus herramientas de memoria y suma lo nuestro: la memoria por proyecto, la nota de estado y la wiki.
 
 El conector carga cuatro extensiones, en este orden (`pi/package.json`):
@@ -97,7 +97,7 @@ Los dos primeros se fijan al compilar (`compilar.sh`), así sin esas opciones el
 
 | Archivo | Cambio |
 | :--- | :--- |
-| `motor/cmd/engram/main.go` | `productName` y `basedOn`: la versión y la ayuda dicen "memoriam (basado en Engram 3.6.2)" |
+| `motor/cmd/engram/main.go` | `productName` y `basedOn`: la versión y la ayuda dicen "memoriam (basado en Engram 3.8.0)" |
 | `motor/internal/version/check.go` | `buildDisabled`: en "1", nunca consulta a GitHub por versiones nuevas. Lo prueba `memoriam_test.go` |
 | `motor/internal/store/store.go` | Un recuerdo borrado para siempre no deja su texto en el disco: la base sobrescribe con ceros lo que borra (`secure_delete`), el índice de búsqueda lo quita en el acto y se vacía el registro temporal (`wal_checkpoint(TRUNCATE)`). Lo prueba `olvido_definitivo_test.go`. Este cambio rige siempre, no solo al compilar |
 
@@ -117,7 +117,7 @@ memoriam/
   docs/              instalación, arquitectura, pruebas y diseños de piezas pendientes
   compilar.sh        compila dist/memoriam.exe con el Go portátil
   probar-motor.sh    corre las pruebas del motor con el Go portátil
-  motor/             el motor de Engram 3.6.2 (cmd/, internal/) con los cambios de Memoriam
+  motor/             el motor de Engram 3.8.0 (cmd/, internal/, plugin/) con los cambios de Memoriam
   pi/                el conector con Pi y sus pruebas (pi/test)
   plantilla-comun/   la plantilla de la carpeta común (0_Memoria) de cada proyecto
   herramientas/      Go portátil y sus cachés (fuera de Git)
